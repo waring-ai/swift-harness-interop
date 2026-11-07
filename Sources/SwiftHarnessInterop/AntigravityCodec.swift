@@ -1,0 +1,351 @@
+import Foundation
+import SQLite3
+
+/// Pure transcript parser for Antigravity JSONL logs and SQLite step payloads.
+public nonisolated enum AntigravityTranscript {
+    public struct Entry: Sendable {
+        public var step: Int
+        public var message: TransferConversation.Message
+
+        public init(step: Int, message: TransferConversation.Message) {
+            self.step = step
+            self.message = message
+        }
+    }
+
+    public static func userText(_ raw: String) -> String {
+        for tag in ["<USER_REQUEST>", "<user_query>"] {
+            let end = tag == "<USER_REQUEST>" ? "</USER_REQUEST>" : "</user_query>"
+            if let start = raw.range(of: tag), let stop = raw.range(of: end, range: start.upperBound..<raw.endIndex) {
+                return String(raw[start.upperBound..<stop.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func json(_ value: Any) -> String {
+        if let text = value as? String { return text }
+        return (try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed]))
+            .map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+
+    public static func decode(_ data: Data) throws -> [TransferConversation.Message] {
+        try entries(data).map(\.message)
+    }
+
+    public static func entries(_ data: Data) throws -> [Entry] {
+        var result: [Entry] = []
+        var calls: [String: String] = [:]
+        for line in data.split(separator: 10) {
+            guard let row = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
+                throw SessionConversionError("The Antigravity transcript contains an incomplete record.")
+            }
+            let step = row["step_index"] as? Int ?? 0
+            let date = (row["timestamp"] as? String).flatMap(HarnessDate.parse) ?? .distantPast
+            switch row["type"] as? String {
+            case "user_input":
+                let text = userText((row["user_response"] as? String) ?? "")
+                if !text.isEmpty { result.append(.init(step: step, message: .init(role: "user", text: text, date: date))) }
+            case "planner_response":
+                var blocks: [TransferConversation.Block] = []
+                if let text = row["response"] as? String, !text.isEmpty { blocks.append(.text(text)) }
+                for (ordinal, call) in ((row["tool_calls"] as? [[String: Any]]) ?? []).enumerated() {
+                    let native = call["id"] as? String ?? ""
+                    let id = "agy-\(step)-\(ordinal)"
+                    if !native.isEmpty { calls[native] = id }
+                    blocks.append(.toolUse(id: id, name: call["name"] as? String ?? "tool", input: json(call["arguments"] ?? [:])))
+                }
+                if !blocks.isEmpty {
+                    result.append(.init(step: step, message: .init(
+                        role: "assistant",
+                        text: blocks.map(\.text).joined(separator: "\n"),
+                        date: date,
+                        blocks: blocks.contains { if case .toolUse = $0 { return true }; return false } ? blocks : []
+                    )))
+                }
+            default:
+                if let native = row["tool_call_id"] as? String, let id = calls[native] {
+                    for (_, value) in row.sorted(by: { $0.key < $1.key }) {
+                        guard let object = value as? [String: Any], let output = object["result"] ?? object["output"] else { continue }
+                        let block = TransferConversation.Block.toolResult(id: id, text: json(output), isError: false)
+                        result.append(.init(step: step, message: .init(role: "user", text: block.text, date: date, blocks: [block])))
+                    }
+                }
+            }
+        }
+        return result
+    }
+}
+
+/// Pure codec for Antigravity (`antigravity-sqlite-v1`) session archives.
+public nonisolated enum AntigravityTranscriptCodec {
+    public static let format = HarnessTranscriptFormat.antigravitySessionV1
+    public static let formatReferenceVersion = "1.3.4"
+
+    public static func validateID(_ id: String) throws {
+        guard UUID(uuidString: id) != nil, !id.contains("/") else { throw AntigravityWire.invalid }
+    }
+
+    /// Portable content is encoded as completed native user/assistant steps.
+    /// Historical tools are labelled text, never runnable pending calls.
+    public static func encode(
+        _ conversation: TransferConversation, id: String, directory: String, title: String,
+        now: Date = Date()
+    ) throws -> ArchivedTranscript {
+        try validateID(id)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("kando-agy-\(UUID())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let url = scratch.appendingPathComponent("session.db")
+        let db = try InteropSQLiteConnection(url: url)
+        try db.execute(schema)
+        let trajectory = UUID().uuidString.lowercased()
+        let uri = URL(fileURLWithPath: directory).absoluteString
+        func f(_ number: Int, _ data: Data) -> Data { AntigravityWire.field(number, data) }
+        func f(_ number: Int, _ text: String) -> Data { AntigravityWire.field(number, text) }
+        let metadata = f(1, f(1, uri)) + f(2, AntigravityWire.timestamp(now)) + f(6, id) + f(7, uri) + f(18, "default-cli-project")
+        try db.transaction {
+            try db.run("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)", [.text(trajectory), .text(id)])
+            try db.run("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", [.blob(metadata)])
+            for (index, message) in conversation.messages.enumerated() {
+                guard ["user", "assistant"].contains(message.role) else { continue }
+                let user = message.role == "user", type = user ? 14 : 15
+                let timestamp = AntigravityWire.timestamp(message.date)
+                let origin = f(1, trajectory) + AntigravityWire.field(2, integer: UInt64(index)) + f(4, id)
+                let meta = f(1, timestamp) + AntigravityWire.field(3, integer: user ? 4 : 2)
+                    + f(8, timestamp) + f(12, UUID().uuidString.lowercased()) + f(20, origin)
+                let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
+                let body = user ? f(2, text) : f(1, text)
+                let step = AntigravityWire.field(1, integer: UInt64(type)) + AntigravityWire.field(4, integer: 3)
+                    + f(5, meta) + f(user ? 19 : 20, body)
+                try db.run("INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,step_payload,step_format) VALUES (?,?,3,0,?,?,0)",
+                           [.integer(Int64(index)), .integer(Int64(type)), .blob(meta), .blob(step)])
+            }
+            try db.setUserVersion(1)
+        }
+        let info = try JSONSerialization.data(withJSONObject: [
+            "title": title, "directory": directory,
+            "version": formatReferenceVersion, "transferredMessageCount": conversation.messages.count
+        ])
+        return .init(format: format, agentSessionID: id, files: [
+            .init(path: "conversations/\(id).db", data: try Data(contentsOf: url)),
+            .init(path: "kando-metadata/\(id).json", data: info)
+        ])
+    }
+
+    public static func decode(_ archive: ArchivedTranscript) throws -> TransferConversation {
+        let id = archive.agentSessionID
+        guard archive.format == format else { throw AntigravityWire.invalid }
+        try validateID(id)
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("kando-agy-decode-\(UUID())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        var seen: Set<String> = [], ids: Set<String> = []
+        for file in archive.files {
+            let parts = file.path.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count >= 2, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+                  seen.insert(file.path).inserted else { throw AntigravityWire.invalid }
+            let category = String(parts[0])
+            let fileID: String
+            switch category {
+            case "conversations":
+                guard parts.count == 2, file.path.hasSuffix(".db") else { throw AntigravityWire.invalid }
+                fileID = String(parts[1].dropLast(3)); ids.insert(fileID)
+            case "brain":
+                guard parts.count >= 3 else { throw AntigravityWire.invalid }; fileID = String(parts[1])
+            case "kando-metadata":
+                guard parts.count == 2, file.path.hasSuffix(".json") else { throw AntigravityWire.invalid }
+                fileID = String(parts[1].dropLast(5))
+            default: throw AntigravityWire.invalid
+            }
+            try validateID(fileID)
+            let target = scratch.appendingPathComponent(file.path)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try file.data.write(to: target)
+        }
+        guard ids.contains(id) else { throw AntigravityWire.invalid }
+        return .init(messages: try entries(id: id, root: scratch).map(\.message))
+    }
+
+    public static func entries(id: String, root: URL) throws -> [AntigravityTranscript.Entry] {
+        try validateID(id)
+        let dbURL = root.appendingPathComponent("conversations/\(id).db")
+        let db = try InteropSQLiteConnection(url: dbURL, readOnly: true, allowsWALRecovery: true)
+        guard try db.userVersion() == 1 else { throw SessionConversionError("Unsupported Antigravity database version.") }
+        var count = 0
+        try db.query("SELECT trajectory_id, cascade_id, trajectory_type FROM trajectory_meta") { row in
+            count += 1
+            guard row.text(1) == id, row.integer(2) == 4 else { throw AntigravityWire.invalid }
+        }
+        guard count == 1 else { throw AntigravityWire.invalid }
+        let metadata = (try? Data(contentsOf: root.appendingPathComponent("kando-metadata/\(id).json")))
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        let transferredMessageCount = metadata?["transferredMessageCount"] as? Int ?? 0
+        var messages: [AntigravityTranscript.Entry] = []
+        var calls: [String: String] = [:]
+        try db.query("SELECT step_type, metadata, step_payload, idx, status FROM steps WHERE status != 5 ORDER BY idx") { row in
+            guard let bytes = row.blob(2) else { return }
+            let step = try AntigravityWire(bytes)
+            let date = step.message(5)?.message(1)?.date ?? .distantPast
+            if row.integer(0) == 14, let user = step.message(19), let raw = user.text(2) ?? user.text(1) {
+                let text = row.integer(3) >= 0 && row.integer(3) < transferredMessageCount
+                    ? raw : AntigravityTranscript.userText(raw)
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.append(.init(step: Int(row.integer(3)), message: .init(role: "user", text: text, date: date)))
+                }
+            } else if row.integer(0) == 15, let planner = step.message(20) {
+                var blocks: [TransferConversation.Block] = []
+                if let text = planner.text(8) ?? planner.text(1), !text.isEmpty { blocks.append(.text(text)) }
+                for (ordinal, field) in planner.fields.filter({ $0.number == 7 && $0.wire == 2 }).enumerated() {
+                    let call = try AntigravityWire(field.value), native = call.text(1) ?? ""
+                    let identity = "agy-\(row.integer(3))-\(ordinal)"
+                    if !native.isEmpty { calls[native] = identity }
+                    let raw = call.text(3) ?? "{}"
+                    let input = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) ?? [:]
+                    blocks.append(.toolUse(id: identity, name: call.text(2) ?? "tool", input: AntigravityTranscript.json(input)))
+                }
+                if !blocks.isEmpty {
+                    messages.append(.init(step: Int(row.integer(3)), message: .init(
+                        role: "assistant",
+                        text: blocks.map(\.text).joined(separator: "\n"),
+                        date: date,
+                        blocks: blocks.contains { if case .toolUse = $0 { return true }; return false } ? blocks : []
+                    )))
+                }
+            } else if let native = step.message(5)?.message(4)?.text(1), let identity = calls[native] {
+                let result = step.message(140)?.message(2)
+                var text = result?.text(1) ?? step.message(47)?.text(3)
+                if let uri = result?.text(7), let range = uri.range(of: "/brain/" + id + "/") {
+                    let path = "brain/" + id + "/" + uri[range.upperBound...]
+                    let decoded = path.removingPercentEncoding ?? path
+                    let url = root.appendingPathComponent(decoded).standardizedFileURL
+                    let brain = root.appendingPathComponent("brain/" + id).standardizedFileURL.path + "/"
+                    if url.path.hasPrefix(brain), url.resolvingSymlinksInPath().path == url.path,
+                       let full = try? String(contentsOf: url, encoding: .utf8) { text = full }
+                }
+                if let text {
+                    let block = TransferConversation.Block.toolResult(id: identity, text: text, isError: row.integer(4) != 3)
+                    messages.append(.init(step: Int(row.integer(3)), message: .init(role: "user", text: block.text, date: date, blocks: [block])))
+                }
+            }
+        }
+        return messages
+    }
+
+    static let schema = """
+    CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+    CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT false, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    CREATE TABLE subtrajectory_blobs (trajectory_id TEXT PRIMARY KEY, data BLOB);
+    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE step_lookup (step_idx INTEGER PRIMARY KEY, trajectory_id TEXT, subtrajectory_step_idx INTEGER);
+    CREATE TABLE checkpoint_statuses (idx INTEGER PRIMARY KEY, status INTEGER);
+    """
+}
+
+internal nonisolated final class InteropSQLiteConnection {
+    enum Value {
+        case integer(Int64)
+        case text(String)
+        case blob(Data)
+    }
+
+    struct Row {
+        let statement: OpaquePointer
+        func integer(_ column: Int32) -> Int64 { sqlite3_column_int64(statement, column) }
+        func text(_ column: Int32) -> String? { sqlite3_column_text(statement, column).map { String(cString: $0) } }
+        func blob(_ column: Int32) -> Data? {
+            let count = Int(sqlite3_column_bytes(statement, column))
+            guard let bytes = sqlite3_column_blob(statement, column), count > 0 else { return count == 0 ? Data() : nil }
+            return Data(bytes: bytes, count: count)
+        }
+    }
+
+    private var handle: OpaquePointer?
+
+    init(url: URL, readOnly: Bool = false, allowsWALRecovery: Bool = false) throws {
+        let flags = (readOnly && !allowsWALRecovery)
+            ? SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+            : SQLITE_OPEN_READWRITE | (readOnly ? 0 : SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            let message = handle.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "SQLite open failed"
+            sqlite3_close(handle)
+            throw SessionConversionError(message)
+        }
+        sqlite3_busy_timeout(handle, 5_000)
+        if readOnly && allowsWALRecovery { try execute("PRAGMA query_only = ON;") }
+    }
+
+    deinit { sqlite3_close(handle) }
+
+    func execute(_ sql: String) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard sqlite3_exec(handle, sql, nil, nil, &error) == SQLITE_OK else {
+            let message = error.map { String(cString: $0) } ?? "SQLite execution failed"
+            sqlite3_free(error)
+            throw SessionConversionError(message)
+        }
+    }
+
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            let value = try body()
+            try execute("COMMIT;")
+            return value
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    func query(_ sql: String, _ values: [Value] = [], row: (Row) throws -> Void) throws {
+        let statement = try prepare(sql, values)
+        defer { sqlite3_finalize(statement) }
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_ROW { try row(Row(statement: statement)) }
+            else if result == SQLITE_DONE { return }
+            else { throw currentError() }
+        }
+    }
+
+    func run(_ sql: String, _ values: [Value] = []) throws {
+        let statement = try prepare(sql, values)
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw currentError() }
+    }
+
+    func userVersion() throws -> Int {
+        var version = 0
+        try query("PRAGMA user_version;") { version = Int($0.integer(0)) }
+        return version
+    }
+
+    func setUserVersion(_ version: Int) throws { try execute("PRAGMA user_version = \(version);") }
+
+    private func prepare(_ sql: String, _ values: [Value]) throws -> OpaquePointer {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw currentError() }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (index, value) in values.enumerated() {
+            let column = Int32(index + 1)
+            let code: Int32
+            switch value {
+            case .integer(let number): code = sqlite3_bind_int64(statement, column, number)
+            case .text(let string): code = sqlite3_bind_text(statement, column, string, -1, transient)
+            case .blob(let data):
+                code = data.withUnsafeBytes { sqlite3_bind_blob(statement, column, $0.baseAddress, Int32(data.count), transient) }
+            }
+            if code != SQLITE_OK { sqlite3_finalize(statement); throw currentError() }
+        }
+        return statement
+    }
+
+    private func currentError() -> SessionConversionError {
+        .init(handle.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "SQLite error")
+    }
+}

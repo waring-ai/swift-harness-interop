@@ -1,0 +1,160 @@
+import Foundation
+
+/// Conversation content that can move between CLIs. Native bookkeeping and
+/// private reasoning never become instructions for the destination agent.
+public nonisolated struct TransferConversation: Codable, Equatable, Sendable {
+    public enum Block: Codable, Equatable, Sendable {
+        case text(String)
+        case toolUse(id: String, name: String, input: String)
+        case toolResult(id: String, text: String, isError: Bool)
+
+        public var text: String {
+            switch self {
+            case .text(let text): return text
+            case .toolUse(let id, let name, let input): return "[Historical tool call: \(name) · \(id)]\n\(input)"
+            case .toolResult(let id, let text, let isError): return "[Historical tool result: \(id)\(isError ? " · error" : "")]\n\(text)"
+            }
+        }
+    }
+
+    public struct Message: Codable, Equatable, Sendable {
+        public var role: String
+        public var text: String
+        public var date: Date
+        /// Keep tool identity separately from its portable text. Claude and Kiro can
+        /// then render native tools rather than treating outputs as prompts.
+        public var blocks: [Block] = []
+
+        public init(role: String, text: String, date: Date, blocks: [Block] = []) {
+            self.role = role
+            self.text = text
+            self.date = date
+            self.blocks = blocks
+        }
+    }
+
+    public var messages: [Message]
+
+    public init(messages: [Message]) {
+        self.messages = messages
+    }
+}
+
+public nonisolated struct SessionConversionError: LocalizedError, Sendable {
+    public var message: String
+    public var errorDescription: String? { message }
+    public init(_ message: String) { self.message = message }
+}
+
+/// Reads archive bytes and converts between native harness formats and the
+/// common `kando.session.v1` transfer envelope.
+public nonisolated enum SessionConversion {
+    public static func agent(forFormat format: String) -> HarnessAgent? {
+        switch format {
+        case HarnessTranscriptFormat.claudeSessionV1: .claudeCode
+        case HarnessTranscriptFormat.codexRolloutV1: .codex
+        case HarnessTranscriptFormat.openCodeExportV1, HarnessTranscriptFormat.openCodeExportV2: .openCode
+        case HarnessTranscriptFormat.antigravitySessionV1: .antigravity
+        case HarnessTranscriptFormat.kiroSessionV1: .kiro
+        case HarnessTranscriptFormat.junieSessionV1: .junie
+        default: nil
+        }
+    }
+
+    /// All source bytes belong in the common export, including content the
+    /// readable projection cannot yet represent. Re-export is idempotent.
+    public static func export(_ native: ArchivedTranscript) throws -> ArchivedTranscript {
+        if native.format == SessionTransferDocument.format {
+            _ = try SessionTransferDocument(archive: native)
+            return native
+        }
+        return try SessionTransferDocument(native: native).archive()
+    }
+
+    /// With no new identity, restoring to the source harness returns its exact
+    /// archive. Cross-harness restores use a fresh native session identity.
+    public static func restore(
+        _ common: ArchivedTranscript, for agent: HarnessAgent, sessionID: String? = nil,
+        directory: String, title: String, model: String? = nil,
+        openCodeFormat: String = HarnessTranscriptFormat.openCodeExportV1
+    ) throws -> ArchivedTranscript {
+        let document = try SessionTransferDocument(archive: common)
+        return try restore(
+            document, for: agent, sessionID: sessionID, directory: directory,
+            title: title, model: model, openCodeFormat: openCodeFormat
+        )
+    }
+
+    public static func restore(
+        _ document: SessionTransferDocument, for agent: HarnessAgent, sessionID: String? = nil,
+        directory: String, title: String, model: String? = nil,
+        openCodeFormat: String = HarnessTranscriptFormat.openCodeExportV1
+    ) throws -> ArchivedTranscript {
+        if sessionID == nil, Self.agent(forFormat: document.native.format) == agent {
+            return document.native
+        }
+        return try encode(
+            document.conversation, for: agent,
+            sessionID: sessionID ?? newSessionID(for: agent), directory: directory,
+            title: title, model: model, openCodeFormat: openCodeFormat
+        )
+    }
+
+    /// Writer format provenance; these values do not gate installed CLI versions.
+    public static let versions: [HarnessAgent: String] = [
+        .antigravity: "1.3.4",
+        .claudeCode: "2.1.283",
+        .codex: "0.156.1",
+        .openCode: "1.18.30",
+        .kiro: KiroTranscriptCodec.formatReferenceVersion,
+        .junie: JunieTranscriptCodec.formatReferenceVersion
+    ]
+
+    /// OpenCode sorts messages lexically by a 48-bit time prefix. Random
+    /// UUID prefixes can place imported messages after all future turns.
+    public static func openCodeID(_ prefix: String, milliseconds: Int64, descending: Bool = false) -> String {
+        let value = UInt64(bitPattern: milliseconds &* 4096 &+ 1)
+        let time = (descending ? ~value : value) & 0xFFFFFFFFFFFF
+        return prefix + "_" + String(format: "%012llx", time)
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(14)
+    }
+
+    public static func newSessionID(for agent: HarnessAgent, now: Date = Date()) -> String {
+        if agent == .junie { return JunieTranscriptCodec.newID(now: now) }
+        return agent == .openCode
+            ? openCodeID("ses", milliseconds: Int64(now.timeIntervalSince1970 * 1000), descending: true)
+            : UUID().uuidString.lowercased()
+    }
+
+    public static func decode(_ archive: ArchivedTranscript, requireReadableConversation: Bool = true) throws -> TransferConversation {
+        let messages: [TransferConversation.Message]
+        switch archive.format {
+        case SessionTransferDocument.format: messages = try SessionTransferDocument(archive: archive).conversation.messages
+        case HarnessTranscriptFormat.antigravitySessionV1: messages = try AntigravityTranscriptCodec.decode(archive).messages
+        case HarnessTranscriptFormat.kiroSessionV1: messages = try KiroTranscriptCodec.decode(archive).messages
+        case HarnessTranscriptFormat.junieSessionV1: messages = try JunieTranscriptCodec.decode(archive).messages
+        case HarnessTranscriptFormat.claudeSessionV1: messages = try claude(archive)
+        case HarnessTranscriptFormat.codexRolloutV1: messages = try codex(archive)
+        case HarnessTranscriptFormat.openCodeExportV1, HarnessTranscriptFormat.openCodeExportV2: messages = try openCode(archive)
+        default: throw SessionConversionError("This transcript format cannot be converted.")
+        }
+        let conversation = TransferConversation(messages: messages)
+        if requireReadableConversation { try requireReadable(conversation) }
+        return conversation
+    }
+
+    public static func requireReadable(_ conversation: TransferConversation) throws {
+        guard conversation.messages.contains(where: { $0.role == "user" }), !conversation.messages.isEmpty else {
+            throw SessionConversionError("The session has no readable conversation to continue.")
+        }
+    }
+
+    /// Some native stores keep only integer milliseconds. Reject larger
+    /// timestamp changes along with missing, reordered or altered content.
+    public static func matchesReadableHistory(_ actual: TransferConversation, _ expected: TransferConversation) -> Bool {
+        actual.messages.count == expected.messages.count && zip(actual.messages, expected.messages).allSatisfy {
+            $0.role == $1.role && $0.text == $1.text
+                && abs($0.date.timeIntervalSince($1.date)) < 0.001_001
+        }
+    }
+}

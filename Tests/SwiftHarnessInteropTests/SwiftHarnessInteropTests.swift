@@ -1,0 +1,296 @@
+import Foundation
+import Testing
+@testable import SwiftHarnessInterop
+
+private nonisolated enum NativeTranscriptCorpus {
+    struct Capture: Decodable, Sendable {
+        var agent: HarnessAgent
+        var version: String
+        var model: String
+        var format: String
+        var sessionID: String
+        var scenario: String
+        var files: [String]
+    }
+
+    static let root = Bundle.module.resourceURL!
+        .appendingPathComponent("Fixtures/SessionTransfer")
+
+    static func archive(_ folder: String) throws -> ArchivedTranscript {
+        let directory = root.appendingPathComponent(folder)
+        let capture = try JSONDecoder().decode(Capture.self, from: Data(contentsOf: directory.appendingPathComponent("manifest.json")))
+        return ArchivedTranscript(
+            format: capture.format,
+            agentSessionID: capture.sessionID,
+            files: try capture.files.map { .init(path: $0, data: try Data(contentsOf: directory.appendingPathComponent($0))) }
+        )
+    }
+
+    struct ExpectedMessage: Decodable {
+        var role: String
+        var text: String
+        var date: String
+    }
+
+    static func expected(_ folder: String) throws -> [ExpectedMessage] {
+        try JSONDecoder().decode(
+            [ExpectedMessage].self,
+            from: Data(contentsOf: root.appendingPathComponent(folder).appendingPathComponent("expected-messages.json"))
+        )
+    }
+}
+
+@Suite struct SwiftHarnessInteropTests {
+    nonisolated static let captures = [
+        "claude-2.1.289",
+        "codex-0.160.0",
+        "opencode-2.0.20",
+        "antigravity-1.3.4",
+        "kiro-2.28.0",
+        "junie-3813.7"
+    ]
+
+    @Test(arguments: captures)
+    func nativeCaptureMatchesIndependentlyReviewedMessages(_ capture: String) throws {
+        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive(capture))
+        let expected = try NativeTranscriptCorpus.expected(capture)
+        try #require(conversation.messages.count == expected.count)
+        for (actual, oracle) in zip(conversation.messages, expected) {
+            #expect(actual.role == oracle.role)
+            #expect(actual.text == oracle.text)
+            #expect(abs(actual.date.timeIntervalSince(try #require(HarnessDate.parse(oracle.date)))) < 0.000_001)
+        }
+    }
+
+    @Test(arguments: captures)
+    func allNativeSourcesConvertToEveryDestinationWithoutLosingReadableHistory(_ capture: String) throws {
+        let native = try NativeTranscriptCorpus.archive(capture)
+        let expected = try NativeTranscriptCorpus.expected(capture)
+        let source = try SessionConversion.decode(native)
+        for target in HarnessAgent.allCases {
+            let id = SessionConversion.newSessionID(for: target)
+            let formats = target == .openCode
+                ? [HarnessTranscriptFormat.openCodeExportV1, HarnessTranscriptFormat.openCodeExportV2]
+                : [HarnessTranscriptFormat.openCodeExportV1]
+            for format in formats {
+                let converted = try SessionConversion.encode(
+                    source,
+                    for: target,
+                    sessionID: id,
+                    directory: "/tmp/target-repo",
+                    title: "Fixture",
+                    model: "provider/model#low",
+                    openCodeFormat: format
+                )
+                let decoded = try SessionConversion.decode(converted)
+                #expect(decoded.messages.map(\.role) == expected.map(\.role))
+                #expect(decoded.messages.map(\.text) == expected.map(\.text))
+                #expect(converted.agentSessionID != native.agentSessionID)
+                #expect(zip(decoded.messages, source.messages).allSatisfy { abs($0.date.timeIntervalSince($1.date)) < 0.001_001 })
+            }
+        }
+    }
+
+    @Test(arguments: captures)
+    func commonDocumentPreservesEveryNativeByteAndConvertsToEveryDestination(_ capture: String) throws {
+        let native = try NativeTranscriptCorpus.archive(capture)
+        let sourceAgent = try #require(SessionConversion.agent(forFormat: native.format))
+        let expected = try SessionConversion.decode(native)
+        let common = try SessionConversion.export(native)
+        #expect(common.format == SessionTransferDocument.format)
+        #expect(common.agentSessionID == native.agentSessionID)
+        #expect(common.files.map(\.path) == [SessionTransferDocument.filePath])
+        #expect(try SessionConversion.export(common) == common)
+
+        let document = try SessionTransferDocument(archive: common)
+        #expect(document.schema == SessionTransferDocument.schema)
+        #expect(document.version == SessionTransferDocument.version)
+        #expect(document.native == native)
+        #expect(document.conversation == expected)
+        #expect(try SessionConversion.decode(common) == expected)
+
+        let sameAgent = try SessionConversion.restore(
+            common,
+            for: sourceAgent,
+            directory: "/tmp/restored",
+            title: "Restored",
+            openCodeFormat: native.format
+        )
+        #expect(sameAgent == native)
+
+        let rekeyed = try SessionConversion.restore(
+            common,
+            for: sourceAgent,
+            sessionID: SessionConversion.newSessionID(for: sourceAgent),
+            directory: "/tmp/restored",
+            title: "Rekeyed",
+            model: "provider/model",
+            openCodeFormat: native.format
+        )
+        #expect(rekeyed.agentSessionID != native.agentSessionID)
+        #expect(SessionConversion.matchesReadableHistory(try SessionConversion.decode(rekeyed), expected))
+
+        for target in HarnessAgent.allCases {
+            for format in target == .openCode
+                ? [HarnessTranscriptFormat.openCodeExportV1, HarnessTranscriptFormat.openCodeExportV2]
+                : [HarnessTranscriptFormat.openCodeExportV1] {
+                let restored = try SessionConversion.restore(
+                    common,
+                    for: target,
+                    sessionID: SessionConversion.newSessionID(for: target),
+                    directory: "/tmp/restored",
+                    title: "Restored",
+                    model: "provider/model",
+                    openCodeFormat: format
+                )
+                let decoded = try SessionConversion.decode(restored)
+                #expect(SessionConversion.matchesReadableHistory(decoded, expected))
+            }
+        }
+    }
+
+    @Test(arguments: ["claude-2.1.289-fork", "codex-0.160.0-fork", "opencode-2.0.20-fork"])
+    func nativeForkRetainsAncestorButExcludesLaterParentWork(_ capture: String) throws {
+        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive(capture))
+        let text = conversation.messages.map(\.text).joined(separator: "\n")
+        #expect(text.contains("USER_"))
+        #expect(text.contains("ASSISTANT_"))
+        #expect(text.contains("TOOL_"))
+        #expect(conversation.messages.last?.text == "FORK_BRANCH")
+        #expect(!text.contains("PARENT_AFTER_FORK"))
+    }
+
+    @Test func legacyOpenCodeImportMigrationKeepsIdentityAndHistory() throws {
+        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289"))
+        let legacy = try SessionConversion.encode(
+            conversation,
+            for: .openCode,
+            sessionID: "ses_original",
+            directory: "/tmp/original",
+            title: "Original title",
+            model: "provider/model"
+        )
+        let migrated = try #require(try OpenCodeV2Transcript.migratedImport(legacy.files[0].data, directory: "/tmp/destination"))
+        let current = ArchivedTranscript(
+            format: HarnessTranscriptFormat.openCodeExportV2,
+            agentSessionID: legacy.agentSessionID,
+            files: [.init(path: legacy.files[0].path, data: migrated)]
+        )
+        let decoded = try SessionConversion.decode(current)
+        #expect(decoded.messages.map { [$0.role, $0.text] } == conversation.messages.map { [$0.role, $0.text] })
+    }
+
+    @Test(arguments: HarnessAgent.allCases)
+    func sessionsWithoutPromptsStillHaveLosslessCommonExports(_ agent: HarnessAgent) throws {
+        let native: ArchivedTranscript
+        if agent == .junie {
+            var snapshot = try NativeTranscriptCorpus.archive("junie-3813.7")
+            snapshot.files.removeAll { $0.path.hasSuffix("/state.json") }
+            for index in snapshot.files.indices where snapshot.files[index].path.hasSuffix("/events.jsonl") {
+                snapshot.files[index].data = Data()
+            }
+            native = snapshot
+        } else {
+            native = try SessionConversion.encode(
+                .init(messages: []),
+                for: agent,
+                sessionID: SessionConversion.newSessionID(for: agent),
+                directory: "/tmp/empty-source",
+                title: "Metadata only",
+                model: "provider/model"
+            )
+        }
+        let common = try SessionConversion.export(native)
+        let document = try SessionTransferDocument(archive: common)
+        #expect(document.native == native)
+        #expect(document.conversation.messages.isEmpty)
+        #expect(try SessionConversion.restore(common, for: agent, directory: "/tmp/empty-source", title: "Restore") == native)
+        #expect(throws: SessionConversionError.self) { try SessionConversion.decode(common) }
+    }
+
+    @Test(arguments: ["checksum", "conversation", "schema", "version", "identity", "extraFile"])
+    func corruptedCommonDocumentsFailBeforeRestoration(_ corruption: String) throws {
+        let native = try NativeTranscriptCorpus.archive("codex-0.160.0")
+        var common = try SessionConversion.export(native)
+        var object = try #require(try JSONSerialization.jsonObject(with: common.files[0].data) as? [String: Any])
+        switch corruption {
+        case "checksum":
+            var source = try #require(object["native"] as? [String: Any])
+            var files = try #require(source["files"] as? [[String: Any]])
+            files[0]["data"] = Data("changed native bytes".utf8).base64EncodedString()
+            source["files"] = files
+            object["native"] = source
+        case "conversation":
+            var conversation = try #require(object["conversation"] as? [String: Any])
+            var messages = try #require(conversation["messages"] as? [[String: Any]])
+            messages[0]["text"] = "A changed prompt"
+            conversation["messages"] = messages
+            object["conversation"] = conversation
+        case "schema": object["schema"] = "unknown.session"
+        case "version": object["version"] = 2
+        case "identity": common.agentSessionID = "another-session"
+        case "extraFile": common.files.append(.init(path: "unexpected.bin", data: Data([0, 255])))
+        default: Issue.record("Missing corruption case")
+        }
+        common.files[0].data = try JSONSerialization.data(withJSONObject: object)
+        #expect(throws: SessionConversionError.self) {
+            try SessionConversion.restore(common, for: .claudeCode, directory: "/tmp/target", title: "Invalid")
+        }
+    }
+
+    @Test(arguments: ["/absolute.bin", "../outside.bin", "a/../outside.bin", "a//alias.bin", "a/./alias.bin", "", "bad\0name"])
+    func commonExportRejectsInvalidNativePaths(_ path: String) throws {
+        var native = try NativeTranscriptCorpus.archive("claude-2.1.289")
+        native.files.append(.init(path: path, data: Data([0, 1])))
+        #expect(throws: SessionConversionError.self) { try SessionConversion.export(native) }
+    }
+
+    @Test func duplicateNativePathsAndNestedCommonDocumentsAreRejected() throws {
+        var native = try NativeTranscriptCorpus.archive("claude-2.1.289")
+        let common = try SessionConversion.export(native)
+        native.files.append(native.files[0])
+        #expect(throws: SessionConversionError.self) { try SessionConversion.export(native) }
+        #expect(throws: SessionConversionError.self) { try SessionTransferDocument(native: common) }
+    }
+
+    @Test(arguments: [1, 16], ["\n", "\n\n"])
+    func kiroAndClaudeRetainStructuredToolBlocksAndProvenance(_ turns: Int, _ separator: String) throws {
+        var messages: [TransferConversation.Message] = []
+        for turn in 0..<turns {
+            let date = Date(timeIntervalSinceReferenceDate: 815_184_000.123_456 + Double(turn))
+            messages.append(.init(role: "user", text: "[notification/info] is literal user text: café/東京 \(turn)", date: date))
+            let calls: [TransferConversation.Block] = [
+                .text("Inspect \(turn)"),
+                .toolUse(id: "shell_\(turn)", name: "shell", input: "{ \"command\": \"cat /tmp/café\", \"turn\": \(turn) }"),
+                .text("Then inspect the next file"),
+                .toolUse(id: "read_\(turn)", name: "read", input: "{\"path\":\"/tmp/東京\"}")
+            ]
+            let results: [TransferConversation.Block] = [
+                .text("[notification/info] is also literal text before the results"),
+                .toolResult(id: "shell_\(turn)", text: "START_\(turn)\n" + String(repeating: "complete café/東京 output\n", count: 8) + "END_\(turn)", isError: false),
+                .toolResult(id: "read_\(turn)", text: "Missing file \(turn)", isError: true),
+                .text("Continue after both results")
+            ]
+            messages += [
+                .init(role: "assistant", text: calls.map(\.text).joined(separator: separator), date: date, blocks: calls),
+                .init(role: "user", text: results.map(\.text).joined(separator: separator), date: date, blocks: results)
+            ]
+        }
+        let expected = TransferConversation(messages: messages)
+        let archive = try SessionConversion.encode(
+            expected,
+            for: .kiro,
+            sessionID: SessionConversion.newSessionID(for: .kiro),
+            directory: "/tmp/structured-kiro",
+            title: "Structured"
+        )
+        let decoded = try SessionConversion.decode(archive)
+        #expect(decoded == expected)
+        let common = try SessionConversion.export(archive)
+        #expect(try SessionConversion.decode(common) == expected)
+
+        let claude = try SessionConversion.restore(common, for: .claudeCode, directory: "/tmp/structured-claude", title: "From Kiro")
+        let readback = try SessionConversion.decode(claude)
+        #expect(readback.messages.map(\.blocks) == expected.messages.map(\.blocks))
+    }
+}
