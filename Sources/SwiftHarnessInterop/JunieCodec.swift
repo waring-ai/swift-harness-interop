@@ -21,57 +21,82 @@ public nonisolated enum JunieTranscriptCodec {
         return "session-" + formatter.string(from: now) + "-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(12)
     }
 
+    /// Prefer the presentation log, whose events carry real timestamps. Batch
+    /// runs omit prompts there, so fall back to model memory, dated from any
+    /// log entries that match it in order.
     public static func decode(_ archive: ArchivedTranscript) throws -> TransferConversation {
         let prefix = "sessions/\(archive.agentSessionID)/"
+        guard let events = archive.files.first(where: { $0.path == prefix + "events.jsonl" }) else {
+            throw SessionConversionError("The Junie event transcript is missing.")
+        }
         var transcript = JunieEventTranscript()
-        if let file = archive.files.first(where: { $0.path == prefix + "events.jsonl" }) {
-            try transcript.append(file.data, requireComplete: true)
+        try transcript.append(events.data, requireComplete: true)
+        let displayed = transcript.entries.map(\.message)
+        if let state = archive.files.first(where: { $0.path == prefix + "state.json" }),
+           let memory = try? JunieNativeHistory.decode(state.data),
+           memory.filter({ $0.role == "user" && $0.blocks.isEmpty }).count > displayed.filter({ $0.role == "user" && $0.blocks.isEmpty }).count {
+            var enriched = memory
+            var displayCursor = 0
+            for index in enriched.indices where enriched[index].date == .distantPast {
+                if let match = displayed[displayCursor...].firstIndex(where: { $0.role == enriched[index].role && $0.text == enriched[index].text }) {
+                    enriched[index].date = displayed[match].date
+                    displayCursor = match + 1
+                }
+            }
+            return .init(messages: enriched)
         }
-        let logMessages = transcript.entries.map(\.message)
-        let stateMessages = try archive.files.first(where: { $0.path == prefix + "state.json" }).map {
-            try JunieNativeHistory.decode($0.data)
-        } ?? []
-        if logMessages.contains(where: { $0.role == "user" && $0.blocks.isEmpty }) || stateMessages.isEmpty {
-            return .init(messages: logMessages)
-        }
-        return .init(messages: stateMessages)
+        return .init(messages: displayed)
     }
 
+    /// Both native model memory and native replay events are necessary. The
+    /// empty patch is significant: null tells Junie there is no prior task.
     public static func encode(
         _ conversation: TransferConversation, id: String, directory: String, title: String,
         model: String? = nil, now: Date = Date()
     ) throws -> ArchivedTranscript {
         try validateID(id)
         let messages = conversation.messages.filter { ["user", "assistant"].contains($0.role) }
-        var rows: [[String: Any]] = []
-        var records: [[String: Any]] = []
-        var sawFirstUser = false
+        guard messages.contains(where: { $0.role == "user" }) else { throw SessionConversionError("Junie needs a user message to continue.") }
+        let namespace = "com.intellij.ml.llm.matterhorn."
+        var observations: [[String: Any]] = [], rows: [[String: Any]] = []
+        let agent: [String: Any] = ["kind": "MainAgent", "id": "main", "name": "main", "type": "LINEAR"]
         for (index, message) in messages.enumerated() {
-            let ms = (message.date.timeIntervalSince1970 * 1000).rounded()
             let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
+            let milliseconds = Int64(message.date.timeIntervalSince1970 * 1000)
             if message.role == "user" {
-                rows.append(["kind": "UserPromptEvent", "requestId": "req-\(index)", "prompt": text,
-                             "presentablePrompt": text, "timestampMs": ms])
-                if sawFirstUser {
-                    records.append(["request": ["name": "issue_description",
-                                                "toolCallId": ["id": "user-\(index)", "name": "issue_description"],
-                                                "inputParams": ["rawJsonObject": [String: Any]()]],
-                                    "result": ["kind": "SimpleToolResult", "text": text, "content": text, "isError": false]])
-                }
-                sawFirstUser = true
+                observations.append([
+                    "assistantRequest": ["type": namespace + "llm.MatterhornAssistantSimpleMessage", "content": ""],
+                    "observerMessages": [["type": "issue_description"]],
+                    "records": [["request": ["type": namespace + "agent.actions.SimpleActionRequest", "name": "issue_description",
+                                               "arguments": "", "thought": "", "content": "", "isTerminalAction": false],
+                                 "result": ["content": text, "images": [String](), "text": text], "useSummary": false]]
+                ])
+                rows.append(["kind": "UserPromptEvent", "requestId": "kando-\(index)", "prompt": text,
+                             "presentablePrompt": text, "requiresConfirmation": false, "timestampMs": milliseconds])
             } else {
-                rows.append(["kind": "SessionA2uxEvent", "taskId": "task-\(index)", "timestampMs": ms,
-                             "event": ["state": "COMPLETED", "agentEvent": ["kind": "ResultBlockUpdatedEvent",
-                                       "stepId": "step-\(index)", "status": "DONE", "result": text]]])
-                records.append(["request": ["name": "answer", "toolCallId": ["id": "assistant-\(index)", "name": "answer"],
-                                            "inputParams": ["rawJsonObject": ["solution_summary": text]]],
-                                "result": ["kind": "SimpleToolResult", "text": text, "content": text, "isError": false]])
+                let tool: [String: Any] = ["id": "kando-\(index)", "callId": "kando-call-\(index)", "name": "submit", "provider": "OpenAI"]
+                let input: [String: Any] = ["rawJsonObject": ["solution_summary": text]]
+                observations.append([
+                    "assistantRequest": ["type": namespace + "llm.MatterhornAssistantChatMessageWithToolUses",
+                                         "toolUses": [["toolCallId": tool, "input": input]], "content": ""],
+                    "observerMessages": [String](),
+                    "records": [["request": ["type": namespace + "agent.actions.ToolActionRequest", "toolCallId": tool,
+                                               "inputParams": input, "thought": "", "content": text, "isTerminalAction": true, "id": "kando-\(index)"],
+                                 "result": ["content": text, "images": [String](), "text": text], "useSummary": false, "group": "SUBMIT"]]
+                ])
+                rows.append(["kind": "SessionA2uxEvent", "taskId": "kando-history", "timestampMs": milliseconds,
+                             "event": ["state": "COMPLETED", "agentEvent": ["kind": "ResultBlockUpdatedEvent", "agent": agent,
+                                        "stepId": "kando-\(index)", "result": text, "title": "Result", "changes": [String]()]]])
             }
         }
-        let first = messages.first(where: { $0.role == "user" })?.text ?? title
+        let history: [String: Any] = ["viewedFiles": [String](), "viewedImports": [String](), "shownCode": [String: String](),
+                                      "currentDirectory": directory, "env": [String: String](), "lastCachedRequest": -1, "pendingSummaries": [String: String]()]
         let state: [String: Any] = [
-            "lastAgentState": ["issue": ["description": first], "observations": [["element": NSNull(),
-                "action": ["rawJsonObject": [String: Any]()], "records": records, "observerMessages": [String]()]], "ideState": [String: Any]()],
+            "currentDirectory": directory,
+            "lastAgentState": ["type": namespace + "agent.states.AgentState", "issue": ["name": title, "description": messages.first(where: { $0.role == "user" })?.text ?? ""],
+                               "observations": observations, "isFinished": true],
+            "lastSessionHistorySnapshot": history, "lastAgentPatch": "", "lastAgentName": "issue",
+            "lastAgentParameters": ["model_parameters": ["model": ["name": model ?? "gpt-6.1-sol", "provider": "OpenAI", "jbai": model ?? "gpt-6.1-sol"]]],
             "observations": [String](), "isProcessed": false
         ]
         let envelope: [String: Any] = ["kind": "SessionA2uxEvent", "event": ["state": "COMPLETED",
@@ -130,6 +155,8 @@ public nonisolated enum JunieNativeHistory {
                     let answer = input["solution_summary"] as? String ?? input["text"] as? String ?? text
                     if !answer.isEmpty { result.append(.init(role: "assistant", text: answer, date: date)) }
                 } else if name == "issue_description" {
+                    // Native's first description is already represented by
+                    // issue; converted subsequent user turns remain records.
                     if !skippedDescription { skippedDescription = true }
                     else if !text.isEmpty {
                         result.append(.init(role: "user", text: text, date: date))

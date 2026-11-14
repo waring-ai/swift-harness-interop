@@ -212,13 +212,12 @@ public nonisolated enum KiroTranscriptCodec {
             if let existing = bucketsByID[id], existing != bucket { return false }
             bucketsByID[id] = bucket
             switch parts[3] {
-            case "session.json", "messages.jsonl", "session.lock":
+            // Native sessions also persist their event-publishing cursor.
+            case "session.json", "messages.jsonl", "session.lock", "publish.cursor":
                 guard parts.count == 4 else { return false }
                 if id == sessionID && parts[3] == "session.json" { hasRootSessionJSON = true }
-            case "tool-outputs":
-                guard parts.count == 5, parts[4].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-.".contains($0)) }) else {
-                    return false
-                }
+            case "tool-outputs", "sub-executions":
+                guard parts.count == 5 else { return false }
             default:
                 return false
             }

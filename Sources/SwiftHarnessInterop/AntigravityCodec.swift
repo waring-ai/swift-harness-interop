@@ -1,7 +1,8 @@
 import Foundation
 import SQLite3
 
-/// Pure transcript parser for Antigravity JSONL logs and SQLite step payloads.
+/// Parser for Antigravity's diagnostic JSONL transcript and the entry shape
+/// shared with its SQLite step payloads.
 public nonisolated enum AntigravityTranscript {
     public struct Entry: Sendable {
         public var step: Int
@@ -13,14 +14,24 @@ public nonisolated enum AntigravityTranscript {
         }
     }
 
-    public static func userText(_ raw: String) -> String {
-        for tag in ["<USER_REQUEST>", "<user_query>"] {
-            let end = tag == "<USER_REQUEST>" ? "</USER_REQUEST>" : "</user_query>"
-            if let start = raw.range(of: tag), let stop = raw.range(of: end, range: start.upperBound..<raw.endIndex) {
-                return String(raw[start.upperBound..<stop.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+    public static func userText(_ text: String) -> String {
+        guard let open = text.range(of: "<USER_REQUEST>"),
+              let close = text.range(of: "</USER_REQUEST>", range: open.upperBound..<text.endIndex) else { return text }
+        var slice = text[open.upperBound..<close.lowerBound]
+        if slice.first == "\n" { slice.removeFirst() }
+        if slice.last == "\n" { slice.removeLast() }
+        return String(slice)
+    }
+
+    /// Native tool arguments are JSON-encoded strings; decode each value so
+    /// the portable input reads as one JSON object.
+    public static func arguments(_ value: Any?) -> [String: Any] {
+        guard let object = value as? [String: Any] else { return [:] }
+        return object.mapValues { value in
+            guard let text = value as? String, let data = text.data(using: .utf8),
+                  let decoded = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) else { return value }
+            return decoded
         }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public static func json(_ value: Any) -> String {
@@ -29,51 +40,52 @@ public nonisolated enum AntigravityTranscript {
             .map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
-    public static func decode(_ data: Data) throws -> [TransferConversation.Message] {
-        try entries(data).map(\.message)
-    }
+    public static func decode(_ data: Data) throws -> [TransferConversation.Message] { try entries(data).map(\.message) }
 
     public static func entries(_ data: Data) throws -> [Entry] {
-        var result: [Entry] = []
-        var calls: [String: String] = [:]
+        var records: [Int: [String: Any]] = [:]
         for line in data.split(separator: 10) {
-            guard let row = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
-                throw SessionConversionError("The Antigravity transcript contains an incomplete record.")
-            }
-            let step = row["step_index"] as? Int ?? 0
-            let date = (row["timestamp"] as? String).flatMap(HarnessDate.parse) ?? .distantPast
-            switch row["type"] as? String {
-            case "user_input":
-                let text = userText((row["user_response"] as? String) ?? "")
-                if !text.isEmpty { result.append(.init(step: step, message: .init(role: "user", text: text, date: date))) }
-            case "planner_response":
+            guard let record = try JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let index = record["step_index"] as? Int else { throw AntigravityWire.invalid }
+            records[index] = record
+        }
+        var messages: [Entry] = []
+        var pending: [String] = []
+        for index in records.keys.sorted() {
+            let record = records[index]!
+            if record["status"] as? String == "CLEARED" { continue }
+            let date = (record["created_at"] as? String).flatMap(HarnessDate.parse) ?? .distantPast
+            let content = record["content"] as? String ?? ""
+            switch record["type"] as? String {
+            case "USER_INPUT":
+                pending.removeAll()
+                let text = userText(content)
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    messages.append(.init(step: index, message: .init(role: "user", text: text, date: date)))
+                }
+            case "PLANNER_RESPONSE":
+                pending.removeAll()
                 var blocks: [TransferConversation.Block] = []
-                if let text = row["response"] as? String, !text.isEmpty { blocks.append(.text(text)) }
-                for (ordinal, call) in ((row["tool_calls"] as? [[String: Any]]) ?? []).enumerated() {
-                    let native = call["id"] as? String ?? ""
-                    let id = "agy-\(step)-\(ordinal)"
-                    if !native.isEmpty { calls[native] = id }
-                    blocks.append(.toolUse(id: id, name: call["name"] as? String ?? "tool", input: json(call["arguments"] ?? [:])))
+                if !content.isEmpty { blocks.append(.text(content)) }
+                for (ordinal, call) in (record["tool_calls"] as? [[String: Any]] ?? []).enumerated() {
+                    let id = "agy-\(index)-\(ordinal)"
+                    blocks.append(.toolUse(id: id, name: call["name"] as? String ?? "tool", input: json(arguments(call["args"]))))
+                    pending.append(id)
                 }
                 if !blocks.isEmpty {
-                    result.append(.init(step: step, message: .init(
-                        role: "assistant",
-                        text: blocks.map(\.text).joined(separator: "\n"),
-                        date: date,
-                        blocks: blocks.contains { if case .toolUse = $0 { return true }; return false } ? blocks : []
-                    )))
+                    messages.append(.init(step: index, message: .init(
+                        role: "assistant", text: blocks.map(\.text).joined(separator: "\n"), date: date, blocks: blocks)))
                 }
+            case "CHECKPOINT", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE": break
             default:
-                if let native = row["tool_call_id"] as? String, let id = calls[native] {
-                    for (_, value) in row.sorted(by: { $0.key < $1.key }) {
-                        guard let object = value as? [String: Any], let output = object["result"] ?? object["output"] else { continue }
-                        let block = TransferConversation.Block.toolResult(id: id, text: json(output), isError: false)
-                        result.append(.init(step: step, message: .init(role: "user", text: block.text, date: date, blocks: [block])))
-                    }
-                }
+                guard !content.isEmpty, !pending.isEmpty else { continue }
+                let block = TransferConversation.Block.toolResult(
+                    id: pending.removeFirst(), text: content,
+                    isError: ["ERROR", "CANCELED", "INTERRUPTED"].contains(record["status"] as? String ?? ""))
+                messages.append(.init(step: index, message: .init(role: "user", text: block.text, date: date, blocks: [block])))
             }
         }
-        return result
+        return messages
     }
 }
 
@@ -121,6 +133,8 @@ public nonisolated enum AntigravityTranscriptCodec {
                 try db.run("INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,step_payload,step_format) VALUES (?,?,3,0,?,?,0)",
                            [.integer(Int64(index)), .integer(Int64(type)), .blob(meta), .blob(step)])
             }
+            // Zero invokes agy's legacy migration and creates a second, invalid
+            // trajectory. This marker is required even for an empty import.
             try db.setUserVersion(1)
         }
         let info = try JSONSerialization.data(withJSONObject: [
@@ -189,6 +203,8 @@ public nonisolated enum AntigravityTranscriptCodec {
             let step = try AntigravityWire(bytes)
             let date = step.message(5)?.message(1)?.date ?? .distantPast
             if row.integer(0) == 14, let user = step.message(19), let raw = user.text(2) ?? user.text(1) {
+                // Imported user text is already unwrapped. Native appended
+                // steps still use the runtime's USER_REQUEST envelope.
                 let text = row.integer(3) >= 0 && row.integer(3) < transferredMessageCount
                     ? raw : AntigravityTranscript.userText(raw)
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -236,13 +252,11 @@ public nonisolated enum AntigravityTranscriptCodec {
     static let schema = """
     CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
     CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT false, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
-    CREATE TABLE subtrajectory_blobs (trajectory_id TEXT PRIMARY KEY, data BLOB);
-    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-    CREATE TABLE step_lookup (step_idx INTEGER PRIMARY KEY, trajectory_id TEXT, subtrajectory_step_idx INTEGER);
-    CREATE TABLE checkpoint_statuses (idx INTEGER PRIMARY KEY, status INTEGER);
+    CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+    CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB);
+    CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
     """
 }
 

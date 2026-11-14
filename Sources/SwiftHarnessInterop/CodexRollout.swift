@@ -12,17 +12,21 @@ public nonisolated enum CodexRollout {
         path.hasSuffix(".zst") ? decodeCompressed(data) : data
     }
 
+    /// Use fixed executable locations and argv, never interpolate transcript
+    /// paths into a shell command. Missing zstd means unknown, not deleted.
+    public static var zstdExecutable: URL? {
+        let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        return paths.map({ URL(fileURLWithPath: $0).appendingPathComponent("zstd") })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
+    }
+
     public static func decodeCompressed(_ data: Data) -> Data? {
-        guard data.starts(with: [0x28, 0xb5, 0x2f, 0xfd]) else { return nil }
-        guard let zstd = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            return nil
-        }
+        guard data.starts(with: [0x28, 0xb5, 0x2f, 0xfd]), let zstd = zstdExecutable else { return nil }
         let process = Process()
         let input = Pipe()
         let output = Pipe()
-        let limit = 64 * 1024 * 1024
-        process.executableURL = URL(fileURLWithPath: zstd)
+        process.executableURL = zstd
         process.arguments = ["-d", "-q", "-c"]
         process.standardInput = input
         process.standardOutput = output
@@ -39,11 +43,6 @@ public nonisolated enum CodexRollout {
             let chunk = output.fileHandleForReading.availableData
             if chunk.isEmpty { break }
             decoded.append(chunk)
-            if decoded.count > limit {
-                process.terminate()
-                process.waitUntilExit()
-                return nil
-            }
         }
         process.waitUntilExit()
         return process.terminationStatus == 0 ? decoded : nil

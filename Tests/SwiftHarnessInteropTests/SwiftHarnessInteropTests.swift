@@ -293,4 +293,61 @@ private nonisolated enum NativeTranscriptCorpus {
         let readback = try SessionConversion.decode(claude)
         #expect(readback.messages.map(\.blocks) == expected.messages.map(\.blocks))
     }
+
+    @Test func antigravityDiagnosticTranscriptMatchesNativeSteps() throws {
+        let archive = try NativeTranscriptCorpus.archive("antigravity-1.3.4")
+        let log = try #require(archive.files.first { $0.path.hasSuffix("transcript.jsonl") })
+        let messages = try AntigravityTranscript.decode(log.data)
+        let expected = try NativeTranscriptCorpus.expected("antigravity-1.3.4")
+        #expect(messages.map(\.role) == expected.map(\.role))
+        #expect(messages.first?.text == expected.first?.text)
+        #expect(messages.last?.text == expected.last?.text)
+        // Native arguments are JSON-encoded strings; the portable input decodes them.
+        guard case .toolUse(let id, let name, let input) = messages[1].blocks.last else {
+            Issue.record("The planner step lost its tool call."); return
+        }
+        #expect(id == "agy-1-0" && name == "run_command")
+        let arguments = try #require(try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any])
+        #expect(arguments["WaitMsBeforeAsync"] as? Int == 2000)
+        #expect(arguments["CommandLine"] as? String == "printf KANDO_TOOL_PROBE_492")
+    }
+
+    @Test func antigravityWireKeepsUntouchedFieldsByteForByteAndReadsTheLastValue() throws {
+        // An overlong varint and a repeated field: protobuf readers take the
+        // last occurrence, and unedited records must not be re-encoded.
+        let data = Data([0x08, 0x81, 0x00]) + AntigravityWire.field(2, "first") + AntigravityWire.field(2, "last")
+        var wire = try AntigravityWire(data)
+        #expect(wire.data == data)
+        #expect(wire.integer(1) == 1)
+        #expect(wire.text(2) == "last")
+        try wire.mapMessages(3) { $0 }
+        #expect(wire.data == data)
+    }
+
+    @Test func kiroArchivesWithPublishCursorsAndSubExecutionsDecode() throws {
+        var archive = try NativeTranscriptCorpus.archive("kiro-2.28.0")
+        let session = "sessions/f0de76fe64699496/\(archive.agentSessionID)/"
+        archive.files += [
+            .init(path: session + "publish.cursor", data: Data("42".utf8)),
+            .init(path: session + "sub-executions/exec-1.jsonl", data: Data())
+        ]
+        let expected = try NativeTranscriptCorpus.expected("kiro-2.28.0")
+        #expect(try SessionConversion.decode(archive).messages.map(\.text) == expected.map(\.text))
+    }
+
+    @Test func junieRestoreWritesCompleteNativeModelMemory() throws {
+        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289"))
+        let archive = try SessionConversion.encode(
+            conversation, for: .junie, sessionID: SessionConversion.newSessionID(for: .junie),
+            directory: "/tmp/junie-restore", title: "From Claude"
+        )
+        let stateFile = try #require(archive.files.first { $0.path.hasSuffix("/state.json") })
+        let envelope = try JunieJSON.object(stateFile.data)
+        let blob = try #require(((envelope["event"] as? [String: Any])?["agentEvent"] as? [String: Any])?["blob"] as? String)
+        let state = try JunieJSON.object(Data(blob.utf8))
+        // Junie reads an absent patch as a pending prior task.
+        #expect(state["lastAgentPatch"] as? String == "")
+        #expect(state["lastSessionHistorySnapshot"] != nil)
+        #expect((state["lastAgentState"] as? [String: Any])?["type"] as? String == "com.intellij.ml.llm.matterhorn.agent.states.AgentState")
+    }
 }
