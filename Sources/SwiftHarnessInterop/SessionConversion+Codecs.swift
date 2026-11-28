@@ -33,9 +33,50 @@ extension SessionConversion {
             case "tool_result":
                 return "[Historical tool result: \(part["tool_use_id"] as? String ?? "")\(part["is_error"] as? Bool == true ? " · error" : "")]\n\(content(part["content"]))"
             case "thinking", "redacted_thinking", "reasoning": return nil
-            default: return "[Attachment omitted: \(part["filename"] as? String ?? part["type"] as? String ?? "file")]"
+            case "image", "input_image": return TransferConversation.Block.imagePlaceholder
+            default:
+                if imageBlock(part) != nil { return TransferConversation.Block.imagePlaceholder }
+                return "[Attachment omitted: \(part["filename"] as? String ?? part["type"] as? String ?? "file")]"
             }
         }.joined(separator: "\n\n")
+    }
+
+    /// An image content part in any harness's shape: Claude's base64 source,
+    /// an MCP image, Codex's `input_image` data URL, or an OpenCode file.
+    static func imageBlock(_ part: [String: Any]) -> TransferConversation.Block? {
+        switch part["type"] as? String {
+        case "image":
+            if let source = part["source"] as? [String: Any], source["type"] as? String == "base64",
+               let mediaType = source["media_type"] as? String, let data = source["data"] as? String {
+                return .image(mediaType: mediaType, data: data)
+            }
+            guard let mediaType = part["mimeType"] as? String, mediaType.hasPrefix("image/"),
+                  let data = part["data"] as? String else { return nil }
+            return .image(mediaType: mediaType, data: data)
+        case "input_image":
+            return (part["image_url"] as? String).flatMap(TransferConversation.Block.image(dataURL:))
+        case "file":
+            guard let mediaType = part["mime"] as? String, mediaType.hasPrefix("image/") else { return nil }
+            if let data = part["data"] as? String, !data.hasPrefix("data:") { return .image(mediaType: mediaType, data: data) }
+            return (part["url"] as? String ?? part["uri"] as? String ?? part["data"] as? String)
+                .flatMap(TransferConversation.Block.image(dataURL:))
+        default:
+            return nil
+        }
+    }
+
+    static func imageBlocks(_ value: Any?) -> [TransferConversation.Block] {
+        (value as? [[String: Any]] ?? []).compactMap(imageBlock)
+    }
+
+    /// The text of content parts whose images become blocks of their own.
+    static func textContent(_ value: Any?) -> String {
+        guard let parts = value as? [[String: Any]] else { return content(value) }
+        return content(parts.filter { imageBlock($0) == nil })
+    }
+
+    static func dataURL(_ mediaType: String, _ data: String) -> String {
+        "data:\(mediaType);base64,\(data)"
     }
 
     static func toolInput(_ text: String) -> [String: Any] {
@@ -71,25 +112,29 @@ extension SessionConversion {
         }
         let inputs = provenance["inputs"] as? [String: String] ?? [:]
         let names = provenance["names"] as? [String: String] ?? [:]
-        let blocks: [TransferConversation.Block] = parts.compactMap { part in
+        let blocks: [TransferConversation.Block] = parts.flatMap { part -> [TransferConversation.Block] in
             switch part["type"] as? String {
             case "tool_use":
-                guard let id = part["id"] as? String, let name = part["name"] as? String else { return nil }
+                guard let id = part["id"] as? String, let name = part["name"] as? String else { return [] }
                 let input = inputs[id].flatMap { json(toolInput($0)) == json(part["input"]) ? $0 : nil } ?? json(part["input"])
                 let originalName = names[id].flatMap { toolName($0) == name ? $0 : nil } ?? name
-                return .toolUse(id: id, name: originalName, input: input)
+                return [.toolUse(id: id, name: originalName, input: input)]
             case "tool_result":
-                guard let id = part["tool_use_id"] as? String else { return nil }
-                return .toolResult(id: id, text: content(part["content"]), isError: part["is_error"] as? Bool == true)
-            case "thinking", "redacted_thinking", "reasoning": return nil
+                guard let id = part["tool_use_id"] as? String else { return [] }
+                let result = TransferConversation.Block.toolResult(
+                    id: id, text: textContent(part["content"]), isError: part["is_error"] as? Bool == true)
+                return [result] + imageBlocks(part["content"])
+            case "thinking", "redacted_thinking", "reasoning": return []
             default:
+                if let image = imageBlock(part) { return [image] }
                 if role == "user", provenance["ordinal"] as? Int == nil, part["type"] as? String == "text",
-                   let raw = part["text"] as? String, isClaudeBookkeepingUserText(raw) { return nil }
+                   let raw = part["text"] as? String, isClaudeBookkeepingUserText(raw) { return [] }
                 let text = content([part])
-                return text.isEmpty ? nil : .text(text)
+                return text.isEmpty ? [] : [.text(text)]
             }
         }
-        return blocks.contains { if case .text = $0 { return false }; return true } ? blocks : []
+        let structured = blocks.contains { if case .text = $0 { return false }; return true }
+        return structured ? TransferConversation.Block.canonicalImageOrder(blocks) : []
     }
 
     static func claude(_ archive: ArchivedTranscript) throws -> [TransferConversation.Message] {
@@ -147,7 +192,7 @@ extension SessionConversion {
             } else {
                 rawContent = message["content"]
             }
-            var text = blocks.isEmpty ? content(rawContent) : blocks.map(\.text).joined(separator: separator)
+            var text = blocks.isEmpty ? content(rawContent) : TransferConversation.Block.readableText(blocks, separator: separator)
             let originalText = text
             let originalBlocks = blocks
             // A saved full output belongs to the result that points at it, not to
@@ -175,7 +220,7 @@ extension SessionConversion {
                     }
                 }
             }
-            if !blocks.isEmpty { text = blocks.map(\.text).joined(separator: separator) }
+            if !blocks.isEmpty { text = TransferConversation.Block.readableText(blocks, separator: separator) }
             return text.isEmpty ? nil : (provenance["ordinal"].flatMap { $0 as? Int }.map(Double.init) ?? rank,
                 .init(role: role, text: text, date: date(row["timestamp"]), blocks: blocks))
         }
@@ -303,8 +348,10 @@ extension SessionConversion {
             result.append(.init(role: "assistant", text: block.text, date: date, blocks: [block]))
             if let pending = pendingResults.removeValue(forKey: id) { result.append(pending) }
         }
-        func appendResult(_ block: TransferConversation.Block, id: String, date: Date) {
-            let message = TransferConversation.Message(role: "user", text: block.text, date: date, blocks: [block])
+        func appendResult(_ block: TransferConversation.Block, id: String, date: Date, images: [TransferConversation.Block] = []) {
+            let blocks = [block] + images
+            let message = TransferConversation.Message(
+                role: "user", text: TransferConversation.Block.readableText(blocks, separator: "\n\n"), date: date, blocks: blocks)
             if !emitted.contains("call:" + id), rawCalls.contains(id) || presentationCalls.contains(id) {
                 pendingResults[id] = message
             } else {
@@ -328,23 +375,32 @@ extension SessionConversion {
                     func isSetup(_ kind: String) -> Bool {
                         kind.hasPrefix("environments.") || kind == "agents_md.instructions"
                     }
-                    let text: String
+                    var parts = payload["content"] as? [[String: Any]]
                     if role == "user", kinds.contains(where: isSetup) {
-                        guard let parts = payload["content"] as? [[String: Any]], parts.count == kinds.count else {
+                        guard let all = parts, all.count == kinds.count else {
                             if kinds.contains(where: { $0.hasPrefix("user.") }) {
                                 throw SessionConversionError("The Codex message mixes setup and user content without matching item metadata.")
                             }
                             continue
                         }
-                        text = content(zip(parts, kinds).filter { !isSetup($0.1) }.map(\.0))
-                    } else {
-                        text = content(payload["content"])
+                        parts = zip(all, kinds).filter { !isSetup($0.1) }.map(\.0)
                     }
+                    // Codex wraps an attached image in <image …> markers of its own.
+                    let images = imageBlocks(parts)
+                    if !images.isEmpty {
+                        parts = parts?.filter { part in
+                            guard part["type"] as? String == "input_text", let text = part["text"] as? String else { return true }
+                            return !(text == "</image>" || (text.hasPrefix("<image ") && text.hasSuffix(">") && !text.contains("\n")))
+                        }
+                    }
+                    let prose = parts.map { textContent($0) } ?? content(payload["content"])
+                    let text = ([prose].filter { !$0.isEmpty } + images.map(\.text)).joined(separator: "\n\n")
                     if role == "user", !kinds.contains("user.text") && (text.hasPrefix("# AGENTS.md instructions")
                         || text.hasPrefix("<environment_context>")
                         || text.hasPrefix("<permissions instructions>")
                         || text.hasPrefix("<turn_aborted>")) { continue }
-                    if !text.isEmpty { result.append(.init(role: role, text: text, date: stamp)) }
+                    let blocks: [TransferConversation.Block] = images.isEmpty ? [] : [prose].filter { !$0.isEmpty }.map { .text($0) } + images
+                    if !text.isEmpty { result.append(.init(role: role, text: text, date: stamp, blocks: blocks)) }
                 case "function_call", "custom_tool_call":
                     running.insert(id)
                     if emitted.insert("call:" + id).inserted {
@@ -359,8 +415,8 @@ extension SessionConversion {
                     if emitted.insert("result:" + id).inserted {
                         let provenance = row["kando_transfer"] as? [String: Any] ?? [:]
                         let failed = provenance["isError"] as? Bool ?? isCodexToolError(payload["output"], payload: payload)
-                        let block = TransferConversation.Block.toolResult(id: id, text: content(payload["output"]), isError: failed)
-                        appendResult(block, id: id, date: stamp)
+                        let block = TransferConversation.Block.toolResult(id: id, text: textContent(payload["output"]), isError: failed)
+                        appendResult(block, id: id, date: stamp, images: imageBlocks(payload["output"]))
                     }
                 case "web_search_call":
                     result.append(.init(role: "assistant", text: "[Historical web search]\n\(json(payload["action"]))", date: stamp))
@@ -370,13 +426,15 @@ extension SessionConversion {
                       let item = payload["item"] as? [String: Any], let id = item["id"] as? String {
                 if !rawCalls.contains(id), !running.isEmpty { continue }
                 let name: String, input: String, output: String
+                var images: [TransferConversation.Block] = []
                 let resultObject = item["result"] as? [String: Any]
                 let failed = isCodexToolError(resultObject ?? item["result"], payload: item)
                 switch item["type"] as? String {
                 case "McpToolCall":
                     name = "\(item["server"] as? String ?? "").\(item["tool"] as? String ?? "")"
                     input = json(item["arguments"])
-                    output = content(resultObject?["content"] ?? item["result"])
+                    output = textContent(resultObject?["content"] ?? item["result"])
+                    images = imageBlocks(resultObject?["content"])
                 case "CommandExecution":
                     name = "shell"; input = json(item["command"]); output = json(item["aggregated_output"] ?? item["formatted_output"])
                 case "FileChange":
@@ -392,7 +450,7 @@ extension SessionConversion {
                 }
                 if !rawResults.contains(id), emitted.insert("result:" + id).inserted {
                     let block = TransferConversation.Block.toolResult(id: id, text: output, isError: failed)
-                    appendResult(block, id: id, date: stamp)
+                    appendResult(block, id: id, date: stamp, images: images)
                 }
             }
         }
@@ -432,8 +490,14 @@ extension SessionConversion {
                 }
             }
             guard role == "assistant", parts.contains(where: { $0["type"] as? String == "tool" }) else {
-                let joined = parts.compactMap(text).joined(separator: "\n\n")
-                return joined.isEmpty ? [] : [.init(role: role, text: joined, date: created)]
+                let images = parts.compactMap(imageBlock)
+                guard !images.isEmpty else {
+                    let joined = parts.compactMap(text).joined(separator: "\n\n")
+                    return joined.isEmpty ? [] : [.init(role: role, text: joined, date: created)]
+                }
+                let prose = parts.filter { imageBlock($0) == nil }.compactMap(text).filter { !$0.isEmpty }
+                let blocks = prose.map(TransferConversation.Block.text) + images
+                return [.init(role: role, text: TransferConversation.Block.readableText(blocks, separator: "\n\n"), date: created, blocks: blocks)]
             }
             // A step's calls come first and its outputs follow it, each with
             // its own time, as the model saw them.
@@ -453,7 +517,9 @@ extension SessionConversion {
                     guard status == "completed" || status == "error" else { continue }
                     let result = TransferConversation.Block.toolResult(
                         id: id, text: status == "error" ? json(state["error"]) : content(state["output"]), isError: status == "error")
-                    outputs.append(.init(role: "user", text: result.text, date: stamp(time["end"]) ?? created, blocks: [result]))
+                    let blocks = [result] + imageBlocks(state["attachments"])
+                    outputs.append(.init(role: "user", text: TransferConversation.Block.readableText(blocks, separator: "\n\n"),
+                                         date: stamp(time["end"]) ?? created, blocks: blocks))
                 case "step-start", "step-finish":
                     messages += completionOrder(outputs)
                     outputs.removeAll()
@@ -486,8 +552,26 @@ extension SessionConversion {
         func nextID() -> String {
             openCodeID("msg", milliseconds: milliseconds - Int64(items.count) - 1000 + Int64(rows.count))
         }
-        func user(_ text: String, _ date: Date) {
-            rows.append(["id": nextID(), "type": "user", "time": ["created": ms(date)], "text": text, "files": []])
+        func file(_ image: TransferConversation.Block) -> [String: Any]? {
+            guard case .image(let mediaType, let data) = image else { return nil }
+            let name = "image-\(rows.count).\(mediaType.split(separator: "/").last ?? "png")"
+            return ["data": data, "mime": mediaType, "name": name]
+        }
+        func user(_ text: String, _ date: Date, images: [TransferConversation.Block] = []) {
+            let files = images.compactMap(file).map { $0.merging(["source": ["type": "inline"]]) { _, new in new } }
+            rows.append(["id": nextID(), "type": "user", "time": ["created": ms(date)], "text": text, "files": files])
+        }
+        // A result's images travel inside its tool part.
+        var resultImages: [String: [TransferConversation.Block]] = [:]
+        for index in native.sorted() where items[index].role == "user" {
+            var owner: String?
+            for block in items[index].blocks {
+                switch block {
+                case .toolResult(let id, _, _): owner = id
+                case .image: if let owner { resultImages[owner, default: []].append(block) }
+                case .text, .toolUse: owner = nil
+                }
+            }
         }
         var step: (content: [[String: Any]], created: Date, completed: Date)?
         func flush() {
@@ -501,16 +585,27 @@ extension SessionConversion {
         for (index, item) in items.enumerated() {
             guard native.contains(index) else {
                 flush()
-                if item.role == "user" { user(item.text, item.date) }
+                let images = item.blocks.filter(\.isImage)
+                if item.role == "user", !images.isEmpty {
+                    user(item.blocks.filter { !$0.isImage }.map(\.text).joined(separator: "\n\n"), item.date, images: images)
+                } else if item.role == "user" { user(item.text, item.date) }
                 else { step = ([["type": "text", "text": item.text]], item.date, item.date); flush() }
                 continue
             }
             if item.role == "user" {
                 let texts = item.blocks.compactMap { block -> String? in if case .text(let text) = block { return text }; return nil }
+                var owned = false
+                let images = item.blocks.filter { block in
+                    switch block {
+                    case .toolResult: owned = true; return false
+                    case .image: return !owned
+                    case .text, .toolUse: owned = false; return false
+                    }
+                }
                 // A result ends the step: whatever the model did next, it did
                 // after seeing it.
                 flush()
-                if !texts.isEmpty { user(texts.joined(separator: "\n\n"), item.date) }
+                if !texts.isEmpty || !images.isEmpty { user(texts.joined(separator: "\n\n"), item.date, images: images) }
                 continue
             }
             var current = step ?? ([], item.date, item.date)
@@ -528,11 +623,18 @@ extension SessionConversion {
                     let status = result.isError ? "error" : "completed"
                     var state: [String: Any] = ["status": status, "input": object, "metadata": metadata]
                     if result.isError { state["error"] = ["type": "tool.execution", "message": result.text] }
-                    else { state["content"] = [["type": "text", "text": result.text]] }
+                    else {
+                        let files = (resultImages[id] ?? []).compactMap { image -> [String: Any]? in
+                            guard case .image(let mediaType, let data) = image, var part = file(image) else { return nil }
+                            part["data"] = nil
+                            return part.merging(["type": "file", "uri": dataURL(mediaType, data)]) { _, new in new }
+                        }
+                        state["content"] = [["type": "text", "text": result.text]] + files
+                    }
                     current.content.append(["type": "tool", "id": id, "name": toolName(name), "executed": false, "state": state,
                                             "time": ["created": ms(item.date), "ran": ms(item.date), "completed": ms(result.date)]])
                     current.completed = max(current.completed, result.date)
-                case .toolResult: continue
+                case .toolResult, .image: continue
                 }
             }
             step = current
@@ -561,7 +663,7 @@ extension SessionConversion {
                 switch block {
                 case .toolUse(let call, _, _): id = call
                 case .toolResult(let call, _, _): id = call
-                case .text: continue
+                case .text, .image: continue
                 }
                 if let owner = owners[id] { parent[root(index)] = root(owner) } else { owners[id] = index }
             }
@@ -605,7 +707,7 @@ extension SessionConversion {
                 case .toolResult(let id, _, _):
                     ids[index, default: []].insert(id)
                     if results.updateValue(index, forKey: id) != nil || message.role != "user" { invalid.insert(id) }
-                case .text: break
+                case .text, .image: break
                 }
             }
         }
@@ -651,15 +753,36 @@ extension SessionConversion {
         let portable = TransferConversation(messages: conversation.messages.map {
             .init(role: $0.role, text: $0.text, date: $0.date, blocks: $0.blocks.map(\.withPortableID))
         })
-        let native = try write(portable)
+        let withImages = holdsImages(agent, openCodeFormat: openCodeFormat)
+            ? portable.keepingPortableImages()
+            : TransferConversation(messages: portable.messages.map { $0.foldingImages() })
+        let native = try write(withImages)
         guard conversation.messages.contains(where: { !$0.blocks.isEmpty }) else { return native }
-        if let decoded = try? decode(native, requireReadableConversation: false),
-           matchesReadableHistory(decoded, conversation) {
-            return native
+        func holds(_ written: ArchivedTranscript, _ intended: TransferConversation) -> Bool {
+            guard let decoded = try? decode(written, requireReadableConversation: false) else { return false }
+            return matchesReadableHistory(decoded, conversation) && decoded.images == intended.images
+        }
+        if holds(native, withImages) { return native }
+        // Images the destination could not hold exactly become placeholders
+        // before tool history gives up its native form.
+        if !withImages.images.isEmpty {
+            let folded = TransferConversation(messages: portable.messages.map { $0.foldingImages() })
+            let written = try write(folded)
+            if holds(written, folded) { return written }
         }
         return try write(TransferConversation(messages: conversation.messages.map {
             .init(role: $0.role, text: $0.text, date: $0.date)
         }))
+    }
+
+    /// Destinations whose transcripts carry images to the model. OpenCode's
+    /// v1 export keeps labelled tool text, so its images stay placeholders too.
+    private static func holdsImages(_ agent: HarnessAgent, openCodeFormat: String) -> Bool {
+        switch agent {
+        case .claudeCode, .codex, .kiro: return true
+        case .openCode: return openCodeFormat == HarnessTranscriptFormat.openCodeExportV2
+        case .junie, .antigravity: return false
+        }
     }
 
     private static func encodeNatively(
@@ -690,16 +813,37 @@ extension SessionConversion {
                 let id = UUID().uuidString.lowercased()
                 var provenance: [String: Any] = ["ordinal": ordinal]
                 var inputs: [String: String] = [:], names: [String: String] = [:]
-                var blocks: [[String: Any]] = nativeTools ? item.blocks.map { block in
+                // A result's images go inside it; the message's own follow it.
+                var blocks: [[String: Any]] = []
+                var resultIndex: Int?
+                for block in nativeTools || item.blocks.contains(where: \.isImage) ? item.blocks : [.text(item.text)] {
                     switch block {
-                    case .text(let text): return ["type": "text", "text": text]
+                    case .image(let mediaType, let data):
+                        let image: [String: Any] = ["type": "image",
+                            "source": ["type": "base64", "media_type": mediaType, "data": data]]
+                        if let index = resultIndex {
+                            var content = blocks[index]["content"] as? [[String: Any]] ?? []
+                            if content.isEmpty, let text = blocks[index]["content"] as? String, !text.isEmpty {
+                                content = [["type": "text", "text": text]]
+                            }
+                            blocks[index]["content"] = content + [image]
+                        } else {
+                            blocks.append(image)
+                        }
+                        continue
+                    case .text(let text): blocks.append(["type": "text", "text": text])
                     case .toolUse(let id, let name, let input):
+                        guard nativeTools else { blocks.append(["type": "text", "text": block.text]); break }
                         inputs[id] = input; names[id] = name
-                        return ["type": "tool_use", "id": id, "name": toolName(name), "input": toolInput(input)]
+                        blocks.append(["type": "tool_use", "id": id, "name": toolName(name), "input": toolInput(input)])
                     case .toolResult(let id, let text, let isError):
-                        return ["type": "tool_result", "tool_use_id": id, "content": text, "is_error": isError]
+                        guard nativeTools else { blocks.append(["type": "text", "text": block.text]); break }
+                        blocks.append(["type": "tool_result", "tool_use_id": id, "content": text, "is_error": isError])
+                        resultIndex = blocks.count - 1
+                        continue
                     }
-                } : [["type": "text", "text": item.text]]
+                    resultIndex = nil
+                }
                 if nativeTools, item.role == "user" {
                     let order = blocks.indices.filter { blocks[$0]["type"] as? String == "tool_result" }
                         + blocks.indices.filter { blocks[$0]["type"] as? String != "tool_result" }
@@ -710,7 +854,7 @@ extension SessionConversion {
                 }
                 if !inputs.isEmpty { provenance["inputs"] = inputs; provenance["names"] = names }
                 if nativeTools, item.blocks.count > 1,
-                   item.text == item.blocks.map(\.text).joined(separator: "\n") {
+                   item.text == TransferConversation.Block.readableText(item.blocks, separator: "\n") {
                     provenance["blockSeparator"] = "\n"
                 }
                 var message: [String: Any] = ["role": item.role, "content": blocks]
@@ -733,11 +877,17 @@ extension SessionConversion {
                 "id": sessionID, "session_id": sessionID, "timestamp": stamp(now), "cwd": directory,
                 "originator": "codex-tui", "cli_version": version, "source": "cli", "model_provider": "openai",
                 "base_instructions": ["text": ""], "title": title]]]
-            func message(_ role: String, _ text: String, _ date: Date) {
-                var payload: [String: Any] = ["type": "message", "role": role,
-                    "content": [["type": role == "user" ? "input_text" : "output_text", "text": text]]]
+            func message(_ role: String, _ text: String, _ date: Date, images: [TransferConversation.Block] = []) {
+                var content: [[String: Any]] = text.isEmpty && !images.isEmpty ? []
+                    : [["type": role == "user" ? "input_text" : "output_text", "text": text]]
+                var kinds = content.map { _ in "user.text" }
+                for case .image(let mediaType, let data) in images where role == "user" {
+                    content.append(["type": "input_image", "image_url": dataURL(mediaType, data), "detail": "high"])
+                    kinds.append("user.image")
+                }
+                var payload: [String: Any] = ["type": "message", "role": role, "content": content]
                 if role == "user" {
-                    payload["internal_chat_message_metadata_passthrough"] = ["content_item_kinds": ["user.text"]]
+                    payload["internal_chat_message_metadata_passthrough"] = ["content_item_kinds": kinds]
                 }
                 rows.append(["timestamp": stamp(date), "type": "response_item", "payload": payload])
                 let event: [String: Any] = role == "user"
@@ -752,13 +902,34 @@ extension SessionConversion {
             // originals ride along as provenance only when they had to change.
             let native = Set(completedToolHistory(conversation.messages).filter(\.nativeTools).map(\.ordinal))
             for (index, item) in conversation.messages.enumerated() {
-                guard native.contains(index) else { message(item.role, item.text, item.date); continue }
+                guard native.contains(index) else {
+                    let images = item.blocks.filter(\.isImage)
+                    let prose = images.isEmpty ? item.text
+                        : item.blocks.filter { !$0.isImage }.map(\.text).joined(separator: "\n\n")
+                    message(item.role, prose, item.date, images: images)
+                    continue
+                }
+                var resultRow: Int?
                 for block in item.blocks {
                     var provenance: [String: Any] = [:]
                     let payload: [String: Any]
                     switch block {
+                    case .image(let mediaType, let data):
+                        let image: [String: Any] = ["type": "input_image", "image_url": dataURL(mediaType, data), "detail": "high"]
+                        if let row = resultRow, var output = rows[row]["payload"] as? [String: Any] {
+                            var items = output["output"] as? [[String: Any]] ?? []
+                            if items.isEmpty, let text = output["output"] as? String, !text.isEmpty {
+                                items = [["type": "input_text", "text": text]]
+                            }
+                            output["output"] = items + [image]
+                            rows[row]["payload"] = output
+                        } else {
+                            message(item.role, "", item.date, images: [block])
+                        }
+                        continue
                     case .text(let text):
                         message(item.role, text, item.date)
+                        resultRow = nil
                         continue
                     case .toolUse(let id, let name, let input):
                         let arguments = codexArguments(input)
@@ -772,6 +943,7 @@ extension SessionConversion {
                     var row: [String: Any] = ["timestamp": stamp(item.date), "type": "response_item", "payload": payload]
                     if !provenance.isEmpty { row["kando_transfer"] = provenance }
                     rows.append(row)
+                    if case .toolResult = block { resultRow = rows.count - 1 } else { resultRow = nil }
                 }
             }
             let day = String(stamp(now).prefix(10)).replacingOccurrences(of: "-", with: "/")

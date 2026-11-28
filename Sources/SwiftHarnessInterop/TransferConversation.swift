@@ -8,10 +8,14 @@ public nonisolated struct TransferConversation: Codable, Equatable, Sendable {
         case text(String)
         case toolUse(id: String, name: String, input: String)
         case toolResult(id: String, text: String, isError: Bool)
+        /// Base64 image data. An image directly after a tool result belongs to
+        /// that result; any other image belongs to the message.
+        case image(mediaType: String, data: String)
 
         public var text: String {
             switch self {
             case .text(let text): return text
+            case .image: return Self.imagePlaceholder
             case .toolUse(let id, let name, let input): return "[Historical tool call: \(name) · \(id)]\n\(input)"
             case .toolResult(let id, let text, let isError): return "[Historical tool result: \(id)\(isError ? " · error" : "")]\n\(text)"
             }
@@ -25,7 +29,7 @@ public nonisolated struct TransferConversation: Codable, Equatable, Sendable {
         /// loses nothing and keeps a call and its result paired.
         public var withPortableID: Block {
             switch self {
-            case .text: return self
+            case .text, .image: return self
             case .toolUse(let id, let name, let input): return .toolUse(id: Self.portable(id), name: name, input: input)
             case .toolResult(let id, let text, let isError):
                 return .toolResult(id: Self.portable(id), text: text, isError: isError)
@@ -180,7 +184,8 @@ public nonisolated enum SessionConversion {
     /// way, so an expected message matches either one message with its whole
     /// text (a destination that labels tools as text) or the same blocks, in
     /// order, each carried by a message with the same role and time. Tool ids
-    /// compare in their portable form, the one native encoders write.
+    /// compare in their portable form, the one native encoders write, and
+    /// images as the placeholder a destination without images shows.
     public static func matchesReadableHistory(_ actual: TransferConversation, _ expected: TransferConversation) -> Bool {
         typealias Unit = (role: String, text: String, date: Date)
         func same(_ lhs: Unit, _ rhs: Unit) -> Bool {
@@ -190,9 +195,9 @@ public nonisolated enum SessionConversion {
             message.blocks.isEmpty ? [(message.role, message.text, message.date)]
                 : message.blocks.map { (message.role, $0.withPortableID.text, message.date) }
         }
-        let found = actual.messages.flatMap(units)
+        let found = actual.messages.map { $0.foldingImages() }.flatMap(units)
         var cursor = 0
-        for message in expected.messages {
+        for message in expected.messages.map({ $0.foldingImages() }) {
             if cursor < found.count, same(found[cursor], (message.role, message.text, message.date)) {
                 cursor += 1
                 continue

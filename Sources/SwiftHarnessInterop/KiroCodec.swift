@@ -113,8 +113,17 @@ public nonisolated enum KiroTranscriptCodec {
             let message = conversation.messages[index]
             guard ["user", "assistant"].contains(message.role) else { continue }
             let structured = !message.blocks.isEmpty
-            let blocks = structured ? message.blocks : [.text(message.text)]
-            let separator = message.text == blocks.map(\.text).joined(separator: "\n") ? "\n" : "\n\n"
+            let all = structured ? message.blocks : [.text(message.text)]
+            let separator = message.text == TransferConversation.Block.readableText(all, separator: "\n") ? "\n" : "\n\n"
+            // Kiro attaches images to a prompt or a result, so each rides on
+            // the record before it; a message of images alone gets an empty prompt.
+            var blocks: [TransferConversation.Block] = [], images: [Int: [[String: Any]]] = [:]
+            for block in all {
+                guard case .image(let mediaType, let data) = block else { blocks.append(block); continue }
+                images[max(blocks.count - 1, 0), default: []].append(["data": data, "mimeType": mediaType])
+            }
+            let imageOnly = blocks.isEmpty
+            if imageOnly { blocks = [.text("")] }
             var order = Array(blocks.indices)
             if nativeTools, message.role == "user" {
                 order = order.filter { if case .toolResult = blocks[$0] { return true }; return false }
@@ -125,7 +134,7 @@ public nonisolated enum KiroTranscriptCodec {
                     "role": message.role, "structured": structured, "separator": separator,
                     "referenceDate": message.date.timeIntervalSinceReferenceDate]
                 let block = blocks[part]
-                let payload: [String: Any]
+                var payload: [String: Any]
                 switch block {
                 case .toolUse(let id, let name, let input) where nativeTools:
                     provenance["input"] = input
@@ -141,9 +150,19 @@ public nonisolated enum KiroTranscriptCodec {
                         ? ["type": "user", "content": block.text, "source": "chat"]
                         : ["type": "assistant", "content": block.text, "operationType": "Say"]
                 }
-                if part == 0, structured, message.text != blocks.map(\.text).joined(separator: separator) {
+                if let attached = images[part], payload["type"] as? String != "assistant" {
+                    payload["images"] = attached
+                    // Kiro shows a result's images to the model after the
+                    // result; an empty result would read as no output at all.
+                    if payload["type"] as? String == "tool_result", (payload["content"] as? String ?? "").isEmpty {
+                        payload["content"] = KiroTranscript.imageResultNote
+                        provenance["imageNote"] = true
+                    }
+                }
+                if imageOnly { provenance["imageOnly"] = true }
+                if part == 0, structured, message.text != TransferConversation.Block.readableText(all, separator: separator) {
                     provenance["originalText"] = message.text
-                    provenance["blocksSHA256"] = try KiroTranscript.fingerprint(blocks)
+                    provenance["blocksSHA256"] = try KiroTranscript.fingerprint(all)
                 }
                 record += 1
                 let timestamp = stamp(message.date)

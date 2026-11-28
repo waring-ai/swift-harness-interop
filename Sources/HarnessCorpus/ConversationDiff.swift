@@ -59,7 +59,7 @@ enum ConversationDiff {
     /// Tool structure, in order, regardless of how messages group it.
     static func blocks(_ actual: [Message], _ expected: [Message]) -> Difference? {
         func tools(_ messages: [Message]) -> [TransferConversation.Block] {
-            messages.flatMap { $0.blocks.filter(\.isTool).map(\.withPortableID) }
+            messages.flatMap { $0.foldingImages().blocks.filter(\.isTool).map(\.withPortableID) }
         }
         let lhs = tools(actual), rhs = tools(expected)
         guard lhs != rhs else { return nil }
@@ -70,6 +70,15 @@ enum ConversationDiff {
             + (index < lhs.count ? kind(lhs[index]) : "-") + " vs " + (index < rhs.count ? kind(rhs[index]) : "-"))
     }
 
+    /// Images the destination kept, against the source's.
+    static func images(_ actual: [Message], _ expected: [Message]) -> Difference? {
+        func count(_ messages: [Message]) -> Int { messages.reduce(0) { $0 + $1.blocks.filter(\.isImage).count } }
+        let kept = count(actual), total = count(expected)
+        guard kept < total else { return nil }
+        return .init(summary: kept == 0 ? "images as placeholders" : "some images as placeholders",
+                     detail: "\(kept) of \(total) kept")
+    }
+
     // MARK: - Formatting
 
     private static func kind(_ block: TransferConversation.Block) -> String {
@@ -77,6 +86,7 @@ enum ConversationDiff {
         case .text: "text"
         case .toolUse(_, let name, _): "use:" + name
         case .toolResult(_, _, let isError): isError ? "result!" : "result"
+        case .image: "image"
         }
     }
 
@@ -139,7 +149,7 @@ enum SourceHeuristics {
                 switch block {
                 case .toolUse(let id, _, _): calls.insert(id)
                 case .toolResult(let id, _, _): results.insert(id)
-                case .text: break
+                case .text, .image: break
                 }
             }
         }

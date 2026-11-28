@@ -148,7 +148,7 @@ public nonisolated enum JunieTranscriptCodec {
                         switch block {
                         case .text(let text): current.texts.append(text)
                         case .toolUse(let id, let name, let input): current.calls.append((id, name, input, message.date))
-                        case .toolResult: break
+                        case .toolResult, .image: break
                         }
                     }
                     step = current

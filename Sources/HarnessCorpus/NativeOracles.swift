@@ -48,7 +48,7 @@ enum NativeOracles {
         let leaked = decoded.messages.flatMap(\.blocks).filter { block in
             switch block {
             case .toolUse(let id, _, _), .toolResult(let id, _, _): virtualIDs.contains(id)
-            case .text: false
+            case .text, .image: false
             }
         }.count
         if leaked > 0 {

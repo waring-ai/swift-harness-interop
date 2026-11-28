@@ -362,4 +362,67 @@ private nonisolated enum NativeTranscriptCorpus {
         #expect(state["lastSessionHistorySnapshot"] != nil)
         #expect((state["lastAgentState"] as? [String: Any])?["type"] as? String == "com.intellij.ml.llm.matterhorn.agent.states.AgentState")
     }
+    // MARK: - Images
+
+    /// A 64×32 PNG, green on the left and blue on the right.
+    private static let swatch = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAIAAAAt/+nTAAAAP0lEQVR4nO3PQQ0AMAwDsUAolPF/DcqgDEU+laUDcE5uqs151br3AAAAAAAAAAAAAAAAAAAAAAAAAAAAACsBHyEOgGrAhVpMAAAAAElFTkSuQmCC"
+
+    private static func imageConversation(images: Int = 1) -> TransferConversation {
+        let start = Date(timeIntervalSince1970: 1_795_000_000)
+        let prompt: [TransferConversation.Block] = [.text("[Image #1] The dashboard.")]
+            + Array(repeating: .image(mediaType: "image/png", data: swatch), count: images)
+        let result: [TransferConversation.Block] = [.toolResult(id: "toolu_chart", text: "", isError: false),
+                                                     .image(mediaType: "image/png", data: swatch)]
+        let call: [TransferConversation.Block] = [.text("I'll open the chart."),
+                                                   .toolUse(id: "toolu_chart", name: "Read", input: #"{"file_path":"/srv/chart.png"}"#)]
+        func message(_ role: String, _ blocks: [TransferConversation.Block], _ offset: Double) -> TransferConversation.Message {
+            .init(role: role, text: TransferConversation.Block.readableText(blocks), date: start.addingTimeInterval(offset), blocks: blocks)
+        }
+        return .init(messages: [
+            message("user", prompt, 0),
+            message("assistant", call, 2),
+            message("user", result, 4),
+            .init(role: "assistant", text: "I've looked at both.", date: start.addingTimeInterval(6))
+        ])
+    }
+
+    @Test func imagesReachDestinationsThatShowThemAndBecomePlaceholdersElsewhere() throws {
+        let source = Self.imageConversation()
+        let targets = HarnessAgent.allCases.map { ($0, HarnessTranscriptFormat.openCodeExportV1) }
+            + [(HarnessAgent.openCode, HarnessTranscriptFormat.openCodeExportV2)]
+        for (target, format) in targets {
+            let converted = try SessionConversion.encode(
+                source, for: target, sessionID: SessionConversion.newSessionID(for: target),
+                directory: "/tmp/target-repo", title: "Images", model: "provider/model", openCodeFormat: format
+            )
+            let decoded = try SessionConversion.decode(converted)
+            let shown = [.claudeCode, .codex, .kiro].contains(target) || format == HarnessTranscriptFormat.openCodeExportV2
+            #expect(SessionConversion.matchesReadableHistory(decoded, source), "\(target) \(format)")
+            #expect(decoded.images.count == (shown ? 2 : 0), "\(target) \(format)")
+            if !shown {
+                #expect(decoded.messages.contains { $0.text.contains(TransferConversation.Block.imagePlaceholder) })
+            }
+        }
+    }
+
+    @Test func onlyTheLatestTwentyImagesStayImages() throws {
+        let source = Self.imageConversation(images: 24)
+        let converted = try SessionConversion.encode(
+            source, for: .claudeCode, sessionID: SessionConversion.newSessionID(for: .claudeCode),
+            directory: "/tmp/target-repo", title: "Images"
+        )
+        let decoded = try SessionConversion.decode(converted)
+        #expect(SessionConversion.matchesReadableHistory(decoded, source))
+        #expect(decoded.images.count == 20)
+        // The result's image is the latest, so it is among those kept.
+        let resultKeepsImage = decoded.messages[2].blocks.contains { $0.isImage }
+        #expect(resultKeepsImage)
+    }
+
+    @Test func imageSizesAreReadFromHeaders() throws {
+        let png = try #require(Data(base64Encoded: Self.swatch))
+        #expect(ImageSize.size(png)?.0 == 64)
+        #expect(ImageSize.size(png)?.1 == 32)
+        #expect(ImageSize.fits(png, within: 63) == false)
+    }
 }

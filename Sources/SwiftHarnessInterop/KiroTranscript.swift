@@ -28,6 +28,10 @@ public nonisolated enum KiroTranscript {
         public var fallback: TransferConversation.Block?
         public var originalText: String?
         public var blocksSHA256: String?
+        /// The record carries only images; its empty prompt is not a block.
+        public var imageOnly = false
+        /// The result's text is the note written for an image-only result.
+        public var imageNote = false
 
         public init?(_ value: Any?) {
             guard let value = value as? [String: Any], let ordinal = value["ordinal"] as? Int, ordinal >= 0,
@@ -41,11 +45,16 @@ public nonisolated enum KiroTranscript {
             input = value["input"] as? String
             originalText = value["originalText"] as? String
             blocksSHA256 = value["blocksSHA256"] as? String
+            imageOnly = value["imageOnly"] as? Bool == true
+            imageNote = value["imageNote"] as? Bool == true
             if let block = value["fallbackBlock"], let data = try? JSONSerialization.data(withJSONObject: block) {
                 fallback = try? JSONDecoder().decode(TransferConversation.Block.self, from: data)
             }
         }
     }
+
+    /// The content of a result that returned only images.
+    static let imageResultNote = "The tool returned the image that follows."
 
     public static func toolInput(_ text: String) -> [String: Any] {
         (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? ["input": text]
@@ -86,6 +95,11 @@ public nonisolated enum KiroTranscript {
                 date = (row["timestamp"] as? String).flatMap(HarnessDate.parse) ?? .distantPast
             }
             let previousCount = result.count
+            let images = (payload["images"] as? [[String: Any]] ?? []).compactMap { image -> TransferConversation.Block? in
+                if let uri = image["uri"] as? String { return .image(dataURL: uri) }
+                guard let mediaType = image["mimeType"] as? String, let data = image["data"] as? String else { return nil }
+                return .image(mediaType: mediaType, data: data)
+            }
             switch payload["type"] as? String {
             case "user":
                 let source = payload["source"] as? String ?? "chat"
@@ -95,7 +109,12 @@ public nonisolated enum KiroTranscript {
                    content.range(of: #"^\s*\[notification/(info|success|warning|error)\]"#, options: .regularExpression) != nil {
                     continue
                 }
-                if !content.isEmpty || transfer != nil {
+                if !images.isEmpty {
+                    let blocks = (transfer?.imageOnly == true ? [] : [.text(content)]) + images
+                    let message = TransferConversation.Message(
+                        role: "user", text: TransferConversation.Block.readableText(blocks, separator: "\n\n"), date: date, blocks: blocks)
+                    result.append(.init(step: index, messageID: id, message: message))
+                } else if !content.isEmpty || transfer != nil {
                     result.append(.init(step: index, messageID: id, message: .init(role: "user", text: content, date: date)))
                 }
             case "assistant":
@@ -129,9 +148,12 @@ public nonisolated enum KiroTranscript {
                         }
                     }
                 }
+                if transfer?.imageNote == true, text == imageResultNote { text = "" }
                 let isError = (payload["success"] as? Bool) == false
-                let block = TransferConversation.Block.toolResult(id: callID, text: text, isError: isError)
-                result.append(.init(step: index, messageID: id, message: .init(role: "user", text: block.text, date: date, blocks: [block])))
+                let blocks = [TransferConversation.Block.toolResult(id: callID, text: text, isError: isError)] + images
+                let message = TransferConversation.Message(
+                    role: "user", text: TransferConversation.Block.readableText(blocks, separator: "\n\n"), date: date, blocks: blocks)
+                result.append(.init(step: index, messageID: id, message: message))
             case "tombstone":
                 if payload["kind"] as? String == "checkpoint_revert",
                    let fromID = payload["effectiveFromMessageId"] as? String,
@@ -147,6 +169,8 @@ public nonisolated enum KiroTranscript {
                 if let fallback = transfer?.fallback, result[last].message.blocks.isEmpty,
                    result[last].message.text == fallback.text {
                     result[last].message.blocks = [fallback]
+                } else if let fallback = transfer?.fallback, case .text(fallback.text)? = result[last].message.blocks.first {
+                    result[last].message.blocks[0] = fallback
                 }
             }
         }
@@ -176,7 +200,7 @@ public nonisolated enum KiroTranscript {
             }
             let ordered = group.sorted { $0.transfer!.index < $1.transfer!.index }
             let blocks = ordered.flatMap { $0.message.blocks.isEmpty ? [.text($0.message.text)] : $0.message.blocks }
-            var text = blocks.map(\.text).joined(separator: part.separator)
+            var text = TransferConversation.Block.readableText(blocks, separator: part.separator)
             if let metadata = ordered.first?.transfer, let original = metadata.originalText,
                let fingerprint = try? fingerprint(blocks), metadata.blocksSHA256 == fingerprint {
                 text = original

@@ -37,11 +37,22 @@ enum ConvertCommand {
         let native = try load(source)
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let rows = try SessionConversion.decode(native).messages.map {
-            ["role": $0.role, "text": $0.text, "date": formatter.string(from: $0.date)]
+        let rows = try SessionConversion.decode(native).messages.map { message -> [String: Any] in
+            var row: [String: Any] = ["role": message.role, "text": message.text, "date": formatter.string(from: message.date)]
+            if !message.blocks.isEmpty { row["blocks"] = message.blocks.map(Self.kind) }
+            return row
         }
         let data = try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         print(String(decoding: data, as: UTF8.self))
+    }
+
+    private static func kind(_ block: TransferConversation.Block) -> String {
+        switch block {
+        case .text: "text"
+        case .toolUse(_, let name, _): "use:" + name
+        case .toolResult(_, _, let isError): isError ? "result!" : "result"
+        case .image(let mediaType, let data): "image:\(mediaType):\(data.utf8.count)"
+        }
     }
 
     static func run(_ arguments: [String]) throws {

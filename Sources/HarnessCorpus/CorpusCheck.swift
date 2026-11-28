@@ -147,10 +147,14 @@ struct CorpusCheck {
         if let difference = ConversationDiff.readable(decoded.messages, source.messages) {
             return [.init(check: check, severity: .mismatch, summary: difference.summary, detail: difference.detail)]
         }
+        var findings: [Finding] = []
         if let difference = ConversationDiff.blocks(decoded.messages, source.messages) {
-            return [.init(check: check, severity: .warning, summary: difference.summary, detail: difference.detail)]
+            findings.append(.init(check: check, severity: .warning, summary: difference.summary, detail: difference.detail))
         }
-        return []
+        if let difference = ConversationDiff.images(decoded.messages, source.messages) {
+            findings.append(.init(check: check, severity: .warning, summary: difference.summary, detail: difference.detail))
+        }
+        return findings
     }
 
     // MARK: - Helpers
@@ -167,12 +171,5 @@ struct CorpusCheck {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         try? encoder.encode(conversation).write(to: folder.appendingPathComponent(name + ".json"))
-    }
-}
-
-extension TransferConversation.Block {
-    var isTool: Bool {
-        if case .text = self { return false }
-        return true
     }
 }

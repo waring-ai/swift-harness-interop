@@ -63,7 +63,9 @@ public nonisolated enum OpenCodeV2Transcript {
             result["callID"] = part["id"] ?? part["callID"]
             var state = part["state"] as? [String: Any] ?? [:]
             if let content = state["content"] as? [[String: Any]] {
-                state["output"] = content.compactMap { item -> String? in
+                let images = content.filter { SessionConversion.imageBlock($0) != nil }
+                if !images.isEmpty { state["attachments"] = images }
+                state["output"] = content.filter { SessionConversion.imageBlock($0) == nil }.compactMap { item -> String? in
                     if item["type"] as? String == "text" { return item["text"] as? String }
                     if item["type"] as? String == "reasoning" { return nil }
                     return "[Attachment omitted: \(item["filename"] as? String ?? item["type"] as? String ?? "file")]"
