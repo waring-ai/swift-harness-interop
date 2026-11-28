@@ -59,36 +59,111 @@ public nonisolated enum JunieTranscriptCodec {
         guard messages.contains(where: { $0.role == "user" }) else { throw SessionConversionError("Junie needs a user message to continue.") }
         let namespace = "com.intellij.ml.llm.matterhorn."
         var observations: [[String: Any]] = [], rows: [[String: Any]] = []
+        func stamp(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000) }
         let agent: [String: Any] = ["kind": "MainAgent", "id": "main", "name": "main", "type": "LINEAR"]
-        for (index, message) in messages.enumerated() {
-            let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
-            let milliseconds = Int64(message.date.timeIntervalSince1970 * 1000)
-            if message.role == "user" {
-                observations.append([
-                    "assistantRequest": ["type": namespace + "llm.MatterhornAssistantSimpleMessage", "content": ""],
-                    "observerMessages": [["type": "issue_description"]],
-                    "records": [["request": ["type": namespace + "agent.actions.SimpleActionRequest", "name": "issue_description",
-                                               "arguments": "", "thought": "", "content": "", "isTerminalAction": false],
-                                 "result": ["content": text, "images": [String](), "text": text], "useSummary": false]]
-                ])
-                rows.append(["kind": "UserPromptEvent", "requestId": "kando-\(index)", "prompt": text,
-                             "presentablePrompt": text, "requiresConfirmation": false, "timestampMs": milliseconds])
-            } else {
-                let tool: [String: Any] = ["id": "kando-\(index)", "callId": "kando-call-\(index)", "name": "submit", "provider": "OpenAI"]
-                let input: [String: Any] = ["rawJsonObject": ["solution_summary": text]]
-                observations.append([
-                    "assistantRequest": ["type": namespace + "llm.MatterhornAssistantChatMessageWithToolUses",
-                                         "toolUses": [["toolCallId": tool, "input": input]], "content": ""],
-                    "observerMessages": [String](),
-                    "records": [["request": ["type": namespace + "agent.actions.ToolActionRequest", "toolCallId": tool,
-                                               "inputParams": input, "thought": "", "content": text, "isTerminalAction": true, "id": "kando-\(index)"],
-                                 "result": ["content": text, "images": [String](), "text": text], "useSummary": false, "group": "SUBMIT"]]
-                ])
-                rows.append(["kind": "SessionA2uxEvent", "taskId": "kando-history", "timestampMs": milliseconds,
-                             "event": ["state": "COMPLETED", "agentEvent": ["kind": "ResultBlockUpdatedEvent", "agent": agent,
-                                        "stepId": "kando-\(index)", "result": text, "title": "Result", "changes": [String]()]]])
-            }
+        func userTurn(_ text: String, _ date: Date) {
+            let index = rows.count
+            observations.append([
+                "assistantRequest": ["type": namespace + "llm.MatterhornAssistantSimpleMessage", "content": ""],
+                "observerMessages": [["type": "issue_description"]],
+                "records": [["request": ["type": namespace + "agent.actions.SimpleActionRequest", "name": "issue_description",
+                                           "arguments": "", "thought": "", "content": "", "isTerminalAction": false],
+                             "result": ["content": text, "images": [String](), "text": text], "useSummary": false]]
+            ])
+            rows.append(["kind": "UserPromptEvent", "requestId": "kando-\(index)", "prompt": text,
+                         "presentablePrompt": text, "requiresConfirmation": false, "timestampMs": stamp(date)])
         }
+        func answer(_ text: String, _ date: Date) {
+            let index = rows.count
+            let tool: [String: Any] = ["id": "kando-\(index)", "callId": "kando-call-\(index)", "name": "submit", "provider": "OpenAI"]
+            let input: [String: Any] = ["rawJsonObject": ["solution_summary": text]]
+            observations.append([
+                "assistantRequest": ["type": namespace + "llm.MatterhornAssistantChatMessageWithToolUses",
+                                     "toolUses": [["toolCallId": tool, "input": input]], "content": ""],
+                "observerMessages": [String](),
+                "records": [["request": ["type": namespace + "agent.actions.ToolActionRequest", "toolCallId": tool,
+                                           "inputParams": input, "thought": "", "content": text, "isTerminalAction": true, "id": "kando-\(index)"],
+                             "result": ["content": text, "images": [String](), "text": text], "useSummary": false, "group": "SUBMIT"]]
+            ])
+            rows.append(result(text, step: "kando-\(index)", date))
+        }
+        func result(_ text: String, step: String, _ date: Date) -> [String: Any] {
+            ["kind": "SessionA2uxEvent", "taskId": "kando-history", "timestampMs": stamp(date),
+             "event": ["state": "COMPLETED", "agentEvent": ["kind": "ResultBlockUpdatedEvent", "agent": agent,
+                        "stepId": step, "result": text, "title": "Result", "changes": [String]()]]]
+        }
+        // Completed tool pairs become one native step per calling turn: the
+        // model's tool uses with a result record for each. The presentation
+        // log shows them as tool blocks and carries the exact originals.
+        let native = SessionConversion.toolSteps(messages)
+        let results = SessionConversion.toolResults(messages, in: native)
+        var step: (texts: [String], calls: [(id: String, name: String, input: String, date: Date)], date: Date)?
+        func flush() {
+            guard let current = step else { return }
+            step = nil
+            let index = rows.count
+            var uses: [[String: Any]] = [], records: [[String: Any]] = [], calls: [[String: Any]] = [], outputs: [[String: Any]] = []
+            if !current.texts.isEmpty { rows.append(result(current.texts.joined(separator: "\n\n"), step: "kando-\(index)", current.date)) }
+            for call in current.calls {
+                guard let output = results[call.id] else { continue }
+                let name = SessionConversion.toolName(call.name)
+                let object = SessionConversion.toolInput(call.input)
+                let tool: [String: Any] = ["id": call.id, "callId": "callid_" + UUID().uuidString.lowercased(), "name": name, "provider": "OpenAI"]
+                let parameters = object.keys.sorted().map { key -> String in
+                    let value = object[key].map { $0 as? String ?? JunieJSON.text($0) } ?? ""
+                    return " - \"\(key)\"=" + (object[key] is String ? "\"\(value)\"" : value)
+                }
+                uses.append(["toolCallId": tool, "input": ["rawJsonObject": object]])
+                records.append(["request": ["type": namespace + "agent.actions.ToolActionRequest", "toolCallId": tool,
+                                            "inputParams": ["rawJsonObject": object], "thought": "",
+                                            "content": "\ntool name: \(name)\ntool parameters:\n" + parameters.joined(separator: ",\n"),
+                                            "isTerminalAction": false, "id": call.id],
+                                "result": ["content": output.text, "images": [String](), "text": output.text], "useSummary": false,
+                                "group": junieGroup(name)])
+                let blockID = "kando-tool-" + call.id
+                calls.append(["kind": "SessionA2uxEvent", "taskId": "kando-history", "timestampMs": stamp(call.date),
+                              "kandoTransfer": ["id": call.id, "name": call.name, "input": call.input],
+                              "event": ["state": "IN_PROGRESS", "agentEvent": ["kind": "ToolBlockUpdatedEvent", "agent": agent,
+                                        "stepId": blockID, "status": "IN_PROGRESS", "toolType": name, "text": call.input, "details": ""]]])
+                let status = output.isError ? "FAILED" : "COMPLETED"
+                outputs.append(["kandoOrder": output.order, "kind": "SessionA2uxEvent", "taskId": "kando-history", "timestampMs": stamp(output.date),
+                                "kandoTransfer": ["id": call.id, "output": output.text, "isError": output.isError],
+                                "event": ["state": "COMPLETED", "agentEvent": ["kind": "ToolBlockUpdatedEvent", "agent": agent,
+                                          "stepId": blockID, "status": status, "toolType": name, "text": call.input,
+                                          "details": "", "output": output.text]]])
+            }
+            observations.append([
+                "assistantRequest": ["type": namespace + "llm.MatterhornAssistantChatMessageWithToolUses",
+                                     "toolUses": uses, "content": current.texts.joined(separator: "\n\n")],
+                "observerMessages": [String](), "records": records
+            ])
+            rows += calls + outputs.sorted { ($0["kandoOrder"] as? Int ?? 0) < ($1["kandoOrder"] as? Int ?? 0) }
+                .map { var row = $0; row["kandoOrder"] = nil; return row }
+        }
+        for (index, message) in messages.enumerated() {
+            if native.contains(index) {
+                if message.role == "assistant" {
+                    var current = step ?? ([], [], message.date)
+                    for block in message.blocks {
+                        switch block {
+                        case .text(let text): current.texts.append(text)
+                        case .toolUse(let id, let name, let input): current.calls.append((id, name, input, message.date))
+                        case .toolResult: break
+                        }
+                    }
+                    step = current
+                } else {
+                    flush()
+                    let texts = message.blocks.compactMap { block -> String? in if case .text(let text) = block { return text }; return nil }
+                    if !texts.isEmpty { userTurn(texts.joined(separator: "\n\n"), message.date) }
+                }
+                continue
+            }
+            flush()
+            let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
+            if message.role == "user" { userTurn(text, message.date) } else { answer(text, message.date) }
+        }
+        flush()
         let history: [String: Any] = ["viewedFiles": [String](), "viewedImports": [String](), "shownCode": [String: String](),
                                       "currentDirectory": directory, "env": [String: String](), "lastCachedRequest": -1, "pendingSummaries": [String: String]()]
         let state: [String: Any] = [
@@ -142,7 +217,12 @@ public nonisolated enum JunieNativeHistory {
         for observation in state["observations"] as? [[String: Any]] ?? [] {
             count += 1
             for observer in observation["observerMessages"] as? [[String: Any]] ?? [] where observer["type"] == nil {
-                if let text = observer["message"] as? String, !text.isEmpty { result.append(.init(role: "user", text: text, date: date)) }
+                // The runtime reports its environment this way, wrapped in one
+                // tag (`<terminal_status>`, `<language_detection>`); that is
+                // setup for the model, never something the person wrote.
+                if let text = observer["message"] as? String, !text.isEmpty, !isRuntimeReport(text) {
+                    result.append(.init(role: "user", text: text, date: date))
+                }
             }
             for record in observation["records"] as? [[String: Any]] ?? [] {
                 let request = record["request"] as? [String: Any] ?? [:]
@@ -171,6 +251,28 @@ public nonisolated enum JunieNativeHistory {
             }
         }
         return result
+    }
+}
+
+extension JunieTranscriptCodec {
+    /// Junie's history processor keeps a previous task's tools by group when it
+    /// compresses that task for a follow-up; a record without one is dropped.
+    /// Foreign tools have no native group, so shells count as commands and
+    /// everything else as an external (MCP) tool.
+    static func junieGroup(_ name: String) -> String {
+        let lower = name.lowercased()
+        let shells = ["bash", "shell", "exec_command", "run_command", "run_shell_command", "execute_command", "local_shell", "terminal"]
+        return shells.contains(lower) || lower.hasSuffix("_shell") || lower.hasSuffix("bash") ? "BASH" : "MCP"
+    }
+}
+
+extension JunieNativeHistory {
+    static func isRuntimeReport(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("<"), let end = trimmed.firstIndex(of: ">") else { return false }
+        let tag = trimmed[trimmed.index(after: trimmed.startIndex)..<end]
+        guard !tag.isEmpty, tag.allSatisfy({ $0.isLetter || $0 == "_" || $0 == "-" }) else { return false }
+        return trimmed.hasSuffix("</\(tag)>")
     }
 }
 
@@ -262,6 +364,16 @@ public nonisolated struct JunieEventTranscript: Sendable {
                agent["kind"] as? String != "MainAgent" { return }
             let eventTask = (row["taskId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? task
             let step = eventTask + ":" + (native["stepId"] as? String ?? "main")
+            if let transfer = row["kandoTransfer"] as? [String: Any], let id = transfer["id"] as? String {
+                if let name = transfer["name"] as? String, let input = transfer["input"] as? String {
+                    let block = TransferConversation.Block.toolUse(id: id, name: name, input: input)
+                    put("call:" + step, role: "assistant", text: block.text, date: date, blocks: [block])
+                } else if let text = transfer["output"] as? String {
+                    let block = TransferConversation.Block.toolResult(id: id, text: text, isError: transfer["isError"] as? Bool ?? false)
+                    put("output:" + step, role: "user", text: block.text, date: date, blocks: [block])
+                }
+                return
+            }
             let status = native["status"] as? String ?? ""
             let complete = ["COMPLETED", "DONE", "FINISHED", "SUCCESS", "FAILED", "ERROR", "CANCELLED", "CANCELED", "REJECTED"].contains(status.uppercased())
             switch native["kind"] as? String {

@@ -116,30 +116,82 @@ public nonisolated enum AntigravityTranscriptCodec {
         func f(_ number: Int, _ data: Data) -> Data { AntigravityWire.field(number, data) }
         func f(_ number: Int, _ text: String) -> Data { AntigravityWire.field(number, text) }
         let metadata = f(1, f(1, uri)) + f(2, AntigravityWire.timestamp(now)) + f(6, id) + f(7, uri) + f(18, "default-cli-project")
+        let native = SessionConversion.toolSteps(conversation.messages)
+        let results = SessionConversion.toolResults(conversation.messages, in: native)
+        // Gemini function names allow at most 64 characters.
+        func toolName(_ name: String) -> String { String(SessionConversion.toolName(name).prefix(64)) }
+        var tools: [String: [String: Any]] = [:], stepCount = 0
         try db.transaction {
             try db.run("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)", [.text(trajectory), .text(id)])
             try db.run("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", [.blob(metadata)])
-            for (index, message) in conversation.messages.enumerated() {
-                guard ["user", "assistant"].contains(message.role) else { continue }
-                let user = message.role == "user", type = user ? 14 : 15
-                let timestamp = AntigravityWire.timestamp(message.date)
+            var index = 0
+            func insert(_ type: Int, _ date: Date, user: Bool, call: Data? = nil, payload: Data) throws {
+                let timestamp = AntigravityWire.timestamp(date)
                 let origin = f(1, trajectory) + AntigravityWire.field(2, integer: UInt64(index)) + f(4, id)
-                let meta = f(1, timestamp) + AntigravityWire.field(3, integer: user ? 4 : 2)
+                let meta = f(1, timestamp) + AntigravityWire.field(3, integer: user ? 4 : 2) + (call.map { f(4, $0) } ?? Data())
                     + f(8, timestamp) + f(12, UUID().uuidString.lowercased()) + f(20, origin)
-                let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
-                let body = user ? f(2, text) : f(1, text)
-                let step = AntigravityWire.field(1, integer: UInt64(type)) + AntigravityWire.field(4, integer: 3)
-                    + f(5, meta) + f(user ? 19 : 20, body)
+                let step = AntigravityWire.field(1, integer: UInt64(type)) + AntigravityWire.field(4, integer: 3) + f(5, meta) + payload
                 try db.run("INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,step_payload,step_format) VALUES (?,?,3,0,?,?,0)",
                            [.integer(Int64(index)), .integer(Int64(type)), .blob(meta), .blob(step)])
+                index += 1
             }
+            func user(_ text: String, _ date: Date) throws { try insert(14, date, user: true, payload: f(19, f(2, text))) }
+            // Completed tool pairs become a planner step naming its calls, then
+            // one generic tool step per call holding its output, as agy writes
+            // them. A calling turn's consecutive messages share one planner step.
+            var step: (texts: [String], calls: [(id: String, name: String, input: String, date: Date)], date: Date)?
+            func flush() throws {
+                guard let current = step else { return }
+                step = nil
+                let calls = current.calls.compactMap { item in results[item.id].map { (item, $0) } }
+                func call(_ item: (id: String, name: String, input: String, date: Date)) -> Data {
+                    f(1, item.id) + f(2, toolName(item.name)) + f(3, AntigravityTranscript.json(SessionConversion.toolInput(item.input)))
+                }
+                let text = current.texts.joined(separator: "\n\n")
+                try insert(15, current.date, user: false, payload: f(20, (text.isEmpty ? Data() : f(1, text)) + calls.reduce(Data()) { $0 + f(7, call($1.0)) }))
+                for (item, output) in calls.sorted(by: { $0.1.order < $1.1.order }) {
+                    let object = SessionConversion.toolInput(item.input)
+                    let arguments = object.keys.sorted().reduce(Data()) { data, key in
+                        data + f(1, f(1, key) + f(2, object[key] as? String ?? AntigravityTranscript.json(object[key] ?? "")))
+                    }
+                    try insert(132, output.date, user: false, call: call(item), payload: f(140, arguments + f(2, f(1, output.text))))
+                    tools[item.id] = ["name": item.name, "input": item.input, "isError": output.isError,
+                                      "date": item.date.timeIntervalSince1970]
+                }
+            }
+            for (ordinal, message) in conversation.messages.enumerated() where ["user", "assistant"].contains(message.role) {
+                if native.contains(ordinal) {
+                    if message.role == "assistant" {
+                        var current = step ?? ([], [], message.date)
+                        for block in message.blocks {
+                            switch block {
+                            case .text(let text): current.texts.append(text)
+                            case .toolUse(let id, let name, let input): current.calls.append((id, name, input, message.date))
+                            case .toolResult: break
+                            }
+                        }
+                        step = current
+                    } else {
+                        try flush()
+                        let texts = message.blocks.compactMap { block -> String? in if case .text(let text) = block { return text }; return nil }
+                        if !texts.isEmpty { try user(texts.joined(separator: "\n\n"), message.date) }
+                    }
+                    continue
+                }
+                try flush()
+                let text = message.text.isEmpty ? message.blocks.map(\.text).joined(separator: "\n") : message.text
+                if message.role == "user" { try user(text, message.date) }
+                else { try insert(15, message.date, user: false, payload: f(20, f(1, text))) }
+            }
+            try flush()
+            stepCount = index
             // Zero invokes agy's legacy migration and creates a second, invalid
             // trajectory. This marker is required even for an empty import.
             try db.setUserVersion(1)
         }
         let info = try JSONSerialization.data(withJSONObject: [
             "title": title, "directory": directory,
-            "version": formatReferenceVersion, "transferredMessageCount": conversation.messages.count
+            "version": formatReferenceVersion, "transferredMessageCount": stepCount, "tools": tools
         ])
         return .init(format: format, agentSessionID: id, files: [
             .init(path: "conversations/\(id).db", data: try Data(contentsOf: url)),
@@ -196,6 +248,8 @@ public nonisolated enum AntigravityTranscriptCodec {
         let metadata = (try? Data(contentsOf: root.appendingPathComponent("kando-metadata/\(id).json")))
             .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         let transferredMessageCount = metadata?["transferredMessageCount"] as? Int ?? 0
+        // Original identities of tools a conversion wrote, keyed by call id.
+        let transferredTools = metadata?["tools"] as? [String: [String: Any]] ?? [:]
         var messages: [AntigravityTranscript.Entry] = []
         var calls: [String: String] = [:]
         try db.query("SELECT step_type, metadata, step_payload, idx, status FROM steps WHERE status != 5 ORDER BY idx") { row in
@@ -212,16 +266,30 @@ public nonisolated enum AntigravityTranscriptCodec {
                 }
             } else if row.integer(0) == 15, let planner = step.message(20) {
                 var blocks: [TransferConversation.Block] = []
+                let transferred = row.integer(3) >= 0 && row.integer(3) < transferredMessageCount
                 if let text = planner.text(8) ?? planner.text(1), !text.isEmpty { blocks.append(.text(text)) }
+                var split: [TransferConversation.Message] = blocks.map { .init(role: "assistant", text: $0.text, date: date) }
                 for (ordinal, field) in planner.fields.filter({ $0.number == 7 && $0.wire == 2 }).enumerated() {
                     let call = try AntigravityWire(field.value), native = call.text(1) ?? ""
+                    if transferred, let original = transferredTools[native] {
+                        // Each converted call keeps its own identity and time.
+                        calls[native] = native
+                        let block = TransferConversation.Block.toolUse(
+                            id: native, name: original["name"] as? String ?? call.text(2) ?? "tool",
+                            input: original["input"] as? String ?? call.text(3) ?? "{}")
+                        let callDate = (original["date"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? date
+                        split.append(.init(role: "assistant", text: block.text, date: callDate, blocks: [block]))
+                        continue
+                    }
                     let identity = "agy-\(row.integer(3))-\(ordinal)"
                     if !native.isEmpty { calls[native] = identity }
                     let raw = call.text(3) ?? "{}"
                     let input = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) ?? [:]
                     blocks.append(.toolUse(id: identity, name: call.text(2) ?? "tool", input: AntigravityTranscript.json(input)))
                 }
-                if !blocks.isEmpty {
+                if split.count > blocks.count {
+                    messages += split.map { .init(step: Int(row.integer(3)), message: $0) }
+                } else if !blocks.isEmpty {
                     messages.append(.init(step: Int(row.integer(3)), message: .init(
                         role: "assistant",
                         text: blocks.map(\.text).joined(separator: "\n"),
@@ -241,7 +309,9 @@ public nonisolated enum AntigravityTranscriptCodec {
                        let full = try? String(contentsOf: url, encoding: .utf8) { text = full }
                 }
                 if let text {
-                    let block = TransferConversation.Block.toolResult(id: identity, text: text, isError: row.integer(4) != 3)
+                    let original = row.integer(3) < transferredMessageCount ? transferredTools[native] : nil
+                    let block = TransferConversation.Block.toolResult(
+                        id: identity, text: text, isError: original?["isError"] as? Bool ?? (row.integer(4) != 3))
                     messages.append(.init(step: Int(row.integer(3)), message: .init(role: "user", text: block.text, date: date, blocks: [block])))
                 }
             }

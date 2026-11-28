@@ -90,6 +90,25 @@ public nonisolated enum KiroTranscriptCodec {
 
         var lines = Data()
         var record = 0
+        func append(_ row: [String: Any]) throws {
+            lines.append(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
+            lines.append(10)
+        }
+        // Kiro replays only records that belong to a turn: each prompt opens
+        // one, and its replies and tools carry that turn's execution id.
+        // Records outside a turn load into the session but never reach the model.
+        var execution: (id: String, last: String)?
+        func endTurn() throws {
+            guard let current = execution else { return }
+            execution = nil
+            try append(["id": current.id + "-turn-end", "timestamp": current.last,
+                        "payload": ["type": "turn_end", "stopReason": "end_turn", "executionId": current.id]])
+        }
+        func startTurn(_ timestamp: String) throws {
+            let id = UUID().uuidString.lowercased()
+            execution = (id, timestamp)
+            try append(["id": id + "-turn-start", "timestamp": timestamp, "payload": ["type": "turn_start", "executionId": id]])
+        }
         for (index, nativeTools) in SessionConversion.completedToolHistory(conversation.messages) {
             let message = conversation.messages[index]
             guard ["user", "assistant"].contains(message.role) else { continue }
@@ -127,12 +146,20 @@ public nonisolated enum KiroTranscriptCodec {
                     provenance["blocksSHA256"] = try KiroTranscript.fingerprint(blocks)
                 }
                 record += 1
-                let row: [String: Any] = ["id": "msg-\(record)", "timestamp": stamp(message.date),
-                                          "payload": payload, "kandoTransfer": provenance]
-                lines.append(try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
-                lines.append(10)
+                let timestamp = stamp(message.date)
+                let prompt = payload["type"] as? String == "user"
+                if prompt { try endTurn() } else if execution == nil { try startTurn(timestamp) }
+                var turnPayload = payload
+                if let current = execution {
+                    turnPayload["executionId"] = current.id
+                    execution?.last = timestamp
+                }
+                if turnPayload["type"] as? String == "tool_call" { turnPayload["status"] = "completed" }
+                try append(["id": "msg-\(record)", "timestamp": timestamp, "payload": turnPayload, "kandoTransfer": provenance])
+                if prompt { try startTurn(timestamp) }
             }
         }
+        try endTurn()
         let metaData = try JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
         return .init(format: format, agentSessionID: id, files: [
             .init(path: "sessions/\(bucket)/\(id)/messages.jsonl", data: lines),

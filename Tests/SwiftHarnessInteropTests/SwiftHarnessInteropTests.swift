@@ -67,6 +67,18 @@ private nonisolated enum NativeTranscriptCorpus {
         let native = try NativeTranscriptCorpus.archive(capture)
         let expected = try NativeTranscriptCorpus.expected(capture)
         let source = try SessionConversion.decode(native)
+        // Native tool calls carry their ids in portable form; labelled text keeps the originals.
+        let portableIDs = source.messages.flatMap(\.blocks).compactMap { block -> (String, String)? in
+            guard case .toolUse(let id, _, _) = block, case .toolUse(let portable, _, _) = block.withPortableID,
+                  portable != id else { return nil }
+            return (id, portable)
+        }
+        let acceptedTexts = [
+            expected.map(\.text),
+            expected.map { message in
+                portableIDs.reduce(message.text) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+            }
+        ]
         for target in HarnessAgent.allCases {
             let id = SessionConversion.newSessionID(for: target)
             let formats = target == .openCode
@@ -84,7 +96,7 @@ private nonisolated enum NativeTranscriptCorpus {
                 )
                 let decoded = try SessionConversion.decode(converted)
                 #expect(decoded.messages.map(\.role) == expected.map(\.role))
-                #expect(decoded.messages.map(\.text) == expected.map(\.text))
+                #expect(acceptedTexts.contains(decoded.messages.map(\.text)))
                 #expect(converted.agentSessionID != native.agentSessionID)
                 #expect(zip(decoded.messages, source.messages).allSatisfy { abs($0.date.timeIntervalSince($1.date)) < 0.001_001 })
             }

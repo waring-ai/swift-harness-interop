@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Conversation content that can move between CLIs. Native bookkeeping and
@@ -14,6 +15,29 @@ public nonisolated struct TransferConversation: Codable, Equatable, Sendable {
             case .toolUse(let id, let name, let input): return "[Historical tool call: \(name) · \(id)]\n\(input)"
             case .toolResult(let id, let text, let isError): return "[Historical tool result: \(id)\(isError ? " · error" : "")]\n\(text)"
             }
+        }
+
+        /// The block with its tool id in a form every harness's model API accepts.
+        ///
+        /// Claude and Bedrock reject a tool id outside `[A-Za-z0-9_-]{1,64}`,
+        /// and Junie's ids hold colons and run longer. An id only pairs a call
+        /// with its result inside one session, so a deterministic rewrite
+        /// loses nothing and keeps a call and its result paired.
+        public var withPortableID: Block {
+            switch self {
+            case .text: return self
+            case .toolUse(let id, let name, let input): return .toolUse(id: Self.portable(id), name: name, input: input)
+            case .toolResult(let id, let text, let isError):
+                return .toolResult(id: Self.portable(id), text: text, isError: isError)
+            }
+        }
+
+        static func portable(_ id: String) -> String {
+            let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+            if !id.isEmpty, id.count <= 64, id.allSatisfy(allowed.contains) { return id }
+            let digest = SHA256.hash(data: Data(id.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+            let stem = String(id.map { allowed.contains($0) ? $0 : "_" }.prefix(47))
+            return stem + "_" + digest
         }
     }
 
@@ -151,10 +175,33 @@ public nonisolated enum SessionConversion {
 
     /// Some native stores keep only integer milliseconds. Reject larger
     /// timestamp changes along with missing, reordered or altered content.
+    ///
+    /// Harnesses with native tools split or group a turn's blocks their own
+    /// way, so an expected message matches either one message with its whole
+    /// text (a destination that labels tools as text) or the same blocks, in
+    /// order, each carried by a message with the same role and time. Tool ids
+    /// compare in their portable form, the one native encoders write.
     public static func matchesReadableHistory(_ actual: TransferConversation, _ expected: TransferConversation) -> Bool {
-        actual.messages.count == expected.messages.count && zip(actual.messages, expected.messages).allSatisfy {
-            $0.role == $1.role && $0.text == $1.text
-                && abs($0.date.timeIntervalSince($1.date)) < 0.001_001
+        typealias Unit = (role: String, text: String, date: Date)
+        func same(_ lhs: Unit, _ rhs: Unit) -> Bool {
+            lhs.role == rhs.role && lhs.text == rhs.text && abs(lhs.date.timeIntervalSince(rhs.date)) < 0.001_001
         }
+        func units(_ message: TransferConversation.Message) -> [Unit] {
+            message.blocks.isEmpty ? [(message.role, message.text, message.date)]
+                : message.blocks.map { (message.role, $0.withPortableID.text, message.date) }
+        }
+        let found = actual.messages.flatMap(units)
+        var cursor = 0
+        for message in expected.messages {
+            if cursor < found.count, same(found[cursor], (message.role, message.text, message.date)) {
+                cursor += 1
+                continue
+            }
+            let wanted = units(message)
+            guard cursor + wanted.count <= found.count,
+                  zip(found[cursor...], wanted).allSatisfy(same) else { return false }
+            cursor += wanted.count
+        }
+        return cursor == found.count
     }
 }

@@ -38,11 +38,17 @@ extension SessionConversion {
         }.joined(separator: "\n\n")
     }
 
-    private static func toolInput(_ text: String) -> [String: Any] {
+    static func toolInput(_ text: String) -> [String: Any] {
         (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? ["input": text]
     }
 
-    private static func toolName(_ name: String) -> String {
+    /// Codex sends arguments to the model as a JSON object string.
+    private static func codexArguments(_ input: String) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: Data(input.utf8)), object is [String: Any] { return input }
+        return json(["input": input])
+    }
+
+    static func toolName(_ name: String) -> String {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
         let clean = name.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
         return String((clean.isEmpty ? "tool" : clean).prefix(200))
@@ -98,23 +104,36 @@ extension SessionConversion {
             (row["uuid"] as? String).map { ($0, index) }
         }, uniquingKeysWith: { _, new in new })
         let hasParentPointers = rows.contains { $0.keys.contains("parentUuid") }
-        var chain: Set<String> = []
-        var next = rows.last(where: {
+        let leaf = rows.last(where: {
             ["user", "assistant"].contains($0["type"] as? String ?? "")
                 && $0["isSidechain"] as? Bool != true
                 && $0["isMeta"] as? Bool != true
+                && $0["isVirtual"] as? Bool != true
                 && !($0["uuid"] as? String ?? "").isEmpty
         })?["uuid"] as? String
-        while let id = next, chain.insert(id).inserted { next = indexed[id]?["parentUuid"] as? String }
-        let decoded: [(order: Int, message: TransferConversation.Message)] = rows.enumerated().compactMap { index, row in
-            guard row["isMeta"] as? Bool != true, row["isSidechain"] as? Bool != true,
+        let context = hasParentPointers ? claudeContext(from: leaf, indexed: indexed, positions: latestIndexes) : [:]
+        let decoded: [(order: Double, message: TransferConversation.Message)] = rows.enumerated().compactMap { index, row in
+            // Virtual rows are display-only copies of tool calls made inside a
+            // REPL script; the model saw only the script's own call and result.
+            guard row["isMeta"] as? Bool != true, row["isSidechain"] as? Bool != true, row["isVirtual"] as? Bool != true,
                   let role = row["type"] as? String, ["user", "assistant"].contains(role),
-                  let message = row["message"] as? [String: Any] else { return nil }
+                  var message = row["message"] as? [String: Any] else { return nil }
             let provenance = row["kandoTransfer"] as? [String: Any] ?? [:]
             let transferred = provenance["ordinal"] as? Int != nil
-            if !transferred, role == "user", let text = message["content"] as? String, isClaudeBookkeepingUserText(text) { return nil }
+            if !transferred, role == "user", let text = message["content"] as? String {
+                if let command = claudeCommandText(text) {
+                    guard !command.isEmpty else { return nil }
+                    message["content"] = command
+                } else if isClaudeBookkeepingUserText(text) {
+                    return nil
+                }
+            }
+            var rank = Double(index)
             if let id = row["uuid"] as? String {
-                if hasParentPointers && !chain.contains(id) { return nil }
+                if hasParentPointers {
+                    guard let position = context[id] else { return nil }
+                    rank = position
+                }
                 if latestIndexes[id] != index { return nil }
             }
             var blocks = claudeBlocks(message["content"], provenance: provenance, role: role)
@@ -131,7 +150,9 @@ extension SessionConversion {
             var text = blocks.isEmpty ? content(rawContent) : blocks.map(\.text).joined(separator: separator)
             let originalText = text
             let originalBlocks = blocks
-            for companion in archive.files where companion.path.contains("/tool-results/") {
+            // A saved full output belongs to the result that points at it, not to
+            // a later call whose input happens to name the file.
+            for companion in archive.files where role == "user" && companion.path.contains("/tool-results/") {
                 let suffix = companion.path.split(separator: "/").dropFirst().joined(separator: "/")
                 if originalText.contains(suffix), let full = String(data: companion.data, encoding: .utf8) {
                     let supplement = "[Archived full tool result]\n" + full
@@ -155,10 +176,67 @@ extension SessionConversion {
                 }
             }
             if !blocks.isEmpty { text = blocks.map(\.text).joined(separator: separator) }
-            return text.isEmpty ? nil : (provenance["ordinal"] as? Int ?? index,
+            return text.isEmpty ? nil : (provenance["ordinal"].flatMap { $0 as? Int }.map(Double.init) ?? rank,
                 .init(role: role, text: text, date: date(row["timestamp"]), blocks: blocks))
         }
         return decoded.sorted { $0.order < $1.order }.map(\.message)
+    }
+
+    /// Walks the active branch back from its leaf, ranking each row by file
+    /// position. A compaction boundary ends the branch, but Claude keeps the
+    /// boundary's preserved segment in context directly after the summary
+    /// (the anchor), so those earlier rows are ranked just after it.
+    private static func claudeContext(
+        from leaf: String?,
+        indexed: [String: [String: Any]],
+        positions: [String: Int]
+    ) -> [String: Double] {
+        var ranks: [String: Double] = [:]
+        var next = leaf
+        while let id = next, ranks[id] == nil {
+            ranks[id] = Double(positions[id] ?? 0)
+            let row = indexed[id]
+            if row?["subtype"] as? String == "compact_boundary",
+               let metadata = row?["compactMetadata"] as? [String: Any] {
+                let segment = metadata["preservedSegment"] as? [String: Any] ?? [:]
+                let messages = metadata["preservedMessages"] as? [String: Any] ?? [:]
+                if let anchor = segment["anchorUuid"] as? String ?? messages["anchorUuid"] as? String,
+                   let anchorRank = ranks[anchor] {
+                    var preserved = messages["uuids"] as? [String] ?? []
+                    if preserved.isEmpty, let head = segment["headUuid"] as? String, var cursor = segment["tailUuid"] as? String {
+                        var seen: Set<String> = []
+                        while seen.insert(cursor).inserted {
+                            preserved.insert(cursor, at: 0)
+                            guard cursor != head, let parent = indexed[cursor]?["parentUuid"] as? String else { break }
+                            cursor = parent
+                        }
+                    }
+                    for (offset, uuid) in preserved.enumerated() where ranks[uuid] == nil {
+                        ranks[uuid] = anchorRank + Double(offset + 1) / Double(preserved.count + 1)
+                    }
+                }
+            }
+            next = row?["parentUuid"] as? String
+        }
+        return ranks
+    }
+
+    /// Slash commands are recorded as markup. A command with arguments carries
+    /// the person's request (`/review the parser`); one without is
+    /// bookkeeping such as `/model` or `/compact`, returned empty. Nil when
+    /// the text is not a command.
+    private static func claudeCommandText(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("<command-name>") || trimmed.hasPrefix("<command-message>"),
+              let name = claudeTag("command-name", in: trimmed) else { return nil }
+        let arguments = claudeTag("command-args", in: trimmed)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return arguments.isEmpty ? "" : name + " " + arguments
+    }
+
+    private static func claudeTag(_ tag: String, in text: String) -> String? {
+        guard let open = text.range(of: "<\(tag)>"),
+              let close = text.range(of: "</\(tag)>", range: open.upperBound..<text.endIndex) else { return nil }
+        return String(text[open.upperBound..<close.lowerBound])
     }
 
     private static func isCodexToolError(_ value: Any?, payload: [String: Any] = [:]) -> Bool {
@@ -233,6 +311,9 @@ extension SessionConversion {
                 result.append(message)
             }
         }
+        // Calls a code-mode script makes while its own call runs are shown to
+        // the person, but the model sees only the script's call and output.
+        var running: Set<String> = []
         for row in rows {
             guard let payload = row["payload"] as? [String: Any] else { continue }
             let stamp = date(row["timestamp"])
@@ -261,16 +342,23 @@ extension SessionConversion {
                     }
                     if role == "user", !kinds.contains("user.text") && (text.hasPrefix("# AGENTS.md instructions")
                         || text.hasPrefix("<environment_context>")
-                        || text.hasPrefix("<permissions instructions>")) { continue }
+                        || text.hasPrefix("<permissions instructions>")
+                        || text.hasPrefix("<turn_aborted>")) { continue }
                     if !text.isEmpty { result.append(.init(role: role, text: text, date: stamp)) }
                 case "function_call", "custom_tool_call":
+                    running.insert(id)
                     if emitted.insert("call:" + id).inserted {
-                        let block = TransferConversation.Block.toolUse(id: id, name: payload["name"] as? String ?? "tool", input: json(payload["arguments"] ?? payload["input"]))
+                        let provenance = row["kando_transfer"] as? [String: Any] ?? [:]
+                        let block = TransferConversation.Block.toolUse(
+                            id: id, name: provenance["name"] as? String ?? payload["name"] as? String ?? "tool",
+                            input: provenance["input"] as? String ?? json(payload["arguments"] ?? payload["input"]))
                         appendCall(block, id: id, date: stamp)
                     }
                 case "function_call_output", "custom_tool_call_output":
+                    running.remove(id)
                     if emitted.insert("result:" + id).inserted {
-                        let failed = isCodexToolError(payload["output"], payload: payload)
+                        let provenance = row["kando_transfer"] as? [String: Any] ?? [:]
+                        let failed = provenance["isError"] as? Bool ?? isCodexToolError(payload["output"], payload: payload)
                         let block = TransferConversation.Block.toolResult(id: id, text: content(payload["output"]), isError: failed)
                         appendResult(block, id: id, date: stamp)
                     }
@@ -280,6 +368,7 @@ extension SessionConversion {
                 }
             } else if row["type"] as? String == "event_msg", payload["type"] as? String == "item_completed",
                       let item = payload["item"] as? [String: Any], let id = item["id"] as? String {
+                if !rawCalls.contains(id), !running.isEmpty { continue }
                 let name: String, input: String, output: String
                 let resultObject = item["result"] as? [String: Any]
                 let failed = isCodexToolError(resultObject ?? item["result"], payload: item)
@@ -328,25 +417,180 @@ extension SessionConversion {
             let lhs = (($0["info"] as? [String: Any])?["id"] as? String) ?? ""
             let rhs = (($1["info"] as? [String: Any])?["id"] as? String) ?? ""
             return compareOpenCodeIDs(lhs, rhs) == .orderedAscending
-        }.compactMap { row in
+        }.flatMap { row -> [TransferConversation.Message] in
             guard let info = row["info"] as? [String: Any], let role = info["role"] as? String,
-                  ["user", "assistant"].contains(role), let parts = row["parts"] as? [[String: Any]] else { return nil }
-            if let revertID, let id = info["id"] as? String, compareOpenCodeIDs(id, revertID) != .orderedAscending { return nil }
-            let texts = parts.compactMap { part -> String? in
+                  ["user", "assistant"].contains(role), let parts = row["parts"] as? [[String: Any]] else { return [] }
+            if let revertID, let id = info["id"] as? String, compareOpenCodeIDs(id, revertID) != .orderedAscending { return [] }
+            let milliseconds = ((info["time"] as? [String: Any])?["created"] as? Double) ?? 0
+            let created = Date(timeIntervalSince1970: milliseconds / 1000)
+            func stamp(_ value: Any?) -> Date? { (value as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } }
+            func text(_ part: [String: Any]) -> String? {
                 switch part["type"] as? String {
                 case "text": return part["ignored"] as? Bool == true || part["synthetic"] as? Bool == true ? nil : part["text"] as? String
                 case "file": return "[Attachment omitted: \(part["filename"] as? String ?? "file")]"
-                case "tool":
-                    let state = part["state"] as? [String: Any] ?? [:]
-                    let status = state["status"] as? String ?? "incomplete"
-                    return "[Historical tool call: \(part["tool"] as? String ?? "tool")]\n\(json(state["input"]))\n[Historical tool result: \(status)]\n\(json(state["output"] ?? state["error"]))"
                 default: return nil
                 }
             }
-            let text = texts.joined(separator: "\n\n")
-            let milliseconds = ((info["time"] as? [String: Any])?["created"] as? Double) ?? 0
-            return text.isEmpty ? nil : .init(role: role, text: text, date: Date(timeIntervalSince1970: milliseconds / 1000))
+            guard role == "assistant", parts.contains(where: { $0["type"] as? String == "tool" }) else {
+                let joined = parts.compactMap(text).joined(separator: "\n\n")
+                return joined.isEmpty ? [] : [.init(role: role, text: joined, date: created)]
+            }
+            // A step's calls come first and its outputs follow it, each with
+            // its own time, as the model saw them.
+            var messages: [TransferConversation.Message] = [], outputs: [TransferConversation.Message] = []
+            for part in parts {
+                switch part["type"] as? String {
+                case "tool":
+                    let state = part["state"] as? [String: Any] ?? [:]
+                    let time = state["time"] as? [String: Any] ?? [:]
+                    let provenance = (state["metadata"] as? [String: Any])?["kandoTransfer"] as? [String: Any] ?? [:]
+                    let id = part["callID"] as? String ?? part["id"] as? String ?? ""
+                    let call = TransferConversation.Block.toolUse(
+                        id: id, name: provenance["name"] as? String ?? part["tool"] as? String ?? "tool",
+                        input: provenance["input"] as? String ?? json(state["input"]))
+                    messages.append(.init(role: "assistant", text: call.text, date: stamp(time["start"]) ?? created, blocks: [call]))
+                    let status = state["status"] as? String
+                    guard status == "completed" || status == "error" else { continue }
+                    let result = TransferConversation.Block.toolResult(
+                        id: id, text: status == "error" ? json(state["error"]) : content(state["output"]), isError: status == "error")
+                    outputs.append(.init(role: "user", text: result.text, date: stamp(time["end"]) ?? created, blocks: [result]))
+                case "step-start", "step-finish":
+                    messages += completionOrder(outputs)
+                    outputs.removeAll()
+                default:
+                    guard let value = text(part), !value.isEmpty else { continue }
+                    let time = part["time"] as? [String: Any] ?? [:]
+                    messages.append(.init(role: "assistant", text: value, date: stamp(time["start"] ?? time["created"]) ?? created))
+                }
+            }
+            return messages + completionOrder(outputs)
         }
+    }
+
+    /// Parallel calls return in their own order; a stable sort keeps ties as called.
+    private static func completionOrder(_ outputs: [TransferConversation.Message]) -> [TransferConversation.Message] {
+        outputs.enumerated().sorted { ($0.element.date, $0.offset) < ($1.element.date, $1.offset) }.map(\.element)
+    }
+
+    /// OpenCode v2 keeps a tool's output inside the assistant step that called
+    /// it. Completed pairs become native tool parts; consecutive calling
+    /// messages share one step, as parallel calls do natively. Original names
+    /// and inputs that the provider schema forced to change stay in metadata.
+    private static func openCodeV2Messages(
+        _ items: [TransferConversation.Message], model: [String: Any], tokens: [String: Any], now milliseconds: Int64
+    ) -> [[String: Any]] {
+        let native = toolSteps(items)
+        let results = toolResults(items, in: native)
+        func ms(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
+        var rows: [[String: Any]] = []
+        func nextID() -> String {
+            openCodeID("msg", milliseconds: milliseconds - Int64(items.count) - 1000 + Int64(rows.count))
+        }
+        func user(_ text: String, _ date: Date) {
+            rows.append(["id": nextID(), "type": "user", "time": ["created": ms(date)], "text": text, "files": []])
+        }
+        var step: (content: [[String: Any]], created: Date, completed: Date)?
+        func flush() {
+            guard let current = step else { return }
+            step = nil
+            let calls = current.content.contains { $0["type"] as? String == "tool" }
+            rows.append(["id": nextID(), "type": "assistant", "time": ["created": ms(current.created), "completed": ms(current.completed)],
+                         "agent": "build", "model": model, "content": current.content,
+                         "finish": calls ? "tool-calls" : "stop", "cost": 0, "tokens": tokens])
+        }
+        for (index, item) in items.enumerated() {
+            guard native.contains(index) else {
+                flush()
+                if item.role == "user" { user(item.text, item.date) }
+                else { step = ([["type": "text", "text": item.text]], item.date, item.date); flush() }
+                continue
+            }
+            if item.role == "user" {
+                let texts = item.blocks.compactMap { block -> String? in if case .text(let text) = block { return text }; return nil }
+                // A result ends the step: whatever the model did next, it did
+                // after seeing it.
+                flush()
+                if !texts.isEmpty { user(texts.joined(separator: "\n\n"), item.date) }
+                continue
+            }
+            var current = step ?? ([], item.date, item.date)
+            for block in item.blocks {
+                switch block {
+                case .text(let text):
+                    current.content.append(["type": "text", "text": text])
+                case .toolUse(let id, let name, let input):
+                    guard let result = results[id] else { continue }
+                    let object = toolInput(input)
+                    var provenance: [String: Any] = [:]
+                    if json(object) != input { provenance["input"] = input }
+                    if toolName(name) != name { provenance["name"] = name }
+                    let metadata: [String: Any] = provenance.isEmpty ? [:] : ["kandoTransfer": provenance]
+                    let status = result.isError ? "error" : "completed"
+                    var state: [String: Any] = ["status": status, "input": object, "metadata": metadata]
+                    if result.isError { state["error"] = ["type": "tool.execution", "message": result.text] }
+                    else { state["content"] = [["type": "text", "text": result.text]] }
+                    current.content.append(["type": "tool", "id": id, "name": toolName(name), "executed": false, "state": state,
+                                            "time": ["created": ms(item.date), "ran": ms(item.date), "completed": ms(result.date)]])
+                    current.completed = max(current.completed, result.date)
+                case .toolResult: continue
+                }
+            }
+            step = current
+        }
+        flush()
+        return rows
+    }
+
+    /// The completed tool history a step-based harness (Antigravity, Junie,
+    /// OpenCode v2) can write in place. Those keep a call's output with the
+    /// step that made it, so a tool group interrupted by other messages, such
+    /// as a call that never returned, stays labelled text.
+    static func toolSteps(_ messages: [TransferConversation.Message]) -> Set<Int> {
+        var native = Set(completedToolHistory(messages).filter(\.nativeTools).map(\.ordinal))
+        var parent: [Int: Int] = [:]
+        func root(_ index: Int) -> Int {
+            var current = index
+            while let next = parent[current], next != current { current = next }
+            return current
+        }
+        var owners: [String: Int] = [:]
+        for index in native.sorted() {
+            parent[index] = index
+            for block in messages[index].blocks {
+                let id: String
+                switch block {
+                case .toolUse(let call, _, _): id = call
+                case .toolResult(let call, _, _): id = call
+                case .text: continue
+                }
+                if let owner = owners[id] { parent[root(index)] = root(owner) } else { owners[id] = index }
+            }
+        }
+        var changed = true
+        while changed {
+            changed = false
+            let groups = Dictionary(grouping: native, by: root)
+            for members in groups.values {
+                guard let low = members.min(), let high = members.max(),
+                      (low...high).contains(where: { !native.contains($0) }) else { continue }
+                native.subtract(members)
+                changed = true
+            }
+        }
+        return native
+    }
+
+    /// Each completed result in the order the conversation received it.
+    static func toolResults(
+        _ messages: [TransferConversation.Message], in native: Set<Int>
+    ) -> [String: (text: String, isError: Bool, date: Date, order: Int)] {
+        var results: [String: (text: String, isError: Bool, date: Date, order: Int)] = [:]
+        for index in native.sorted() {
+            for case .toolResult(let id, let text, let isError) in messages[index].blocks {
+                results[id] = (text, isError, messages[index].date, results.count)
+            }
+        }
+        return results
     }
 
     public static func completedToolHistory(_ messages: [TransferConversation.Message]) -> [(ordinal: Int, nativeTools: Bool)] {
@@ -389,10 +633,38 @@ extension SessionConversion {
         }
     }
 
+    /// Writes completed tool history as each destination's native tool calls.
+    /// Where a destination cannot hold some history exactly as it was, the
+    /// whole conversation is written with tools labelled as text instead, so
+    /// a conversion never fails the readable-history check it passed before.
     public static func encode(
         _ conversation: TransferConversation, for agent: HarnessAgent, sessionID: String,
         directory: String, title: String, model: String? = nil, now: Date = Date(),
         openCodeFormat: String = HarnessTranscriptFormat.openCodeExportV1
+    ) throws -> ArchivedTranscript {
+        func write(_ conversation: TransferConversation) throws -> ArchivedTranscript {
+            try encodeNatively(
+                conversation, for: agent, sessionID: sessionID, directory: directory, title: title,
+                model: model, now: now, openCodeFormat: openCodeFormat
+            )
+        }
+        let portable = TransferConversation(messages: conversation.messages.map {
+            .init(role: $0.role, text: $0.text, date: $0.date, blocks: $0.blocks.map(\.withPortableID))
+        })
+        let native = try write(portable)
+        guard conversation.messages.contains(where: { !$0.blocks.isEmpty }) else { return native }
+        if let decoded = try? decode(native, requireReadableConversation: false),
+           matchesReadableHistory(decoded, conversation) {
+            return native
+        }
+        return try write(TransferConversation(messages: conversation.messages.map {
+            .init(role: $0.role, text: $0.text, date: $0.date)
+        }))
+    }
+
+    private static func encodeNatively(
+        _ conversation: TransferConversation, for agent: HarnessAgent, sessionID: String,
+        directory: String, title: String, model: String?, now: Date, openCodeFormat: String
     ) throws -> ArchivedTranscript {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -461,18 +733,46 @@ extension SessionConversion {
                 "id": sessionID, "session_id": sessionID, "timestamp": stamp(now), "cwd": directory,
                 "originator": "codex-tui", "cli_version": version, "source": "cli", "model_provider": "openai",
                 "base_instructions": ["text": ""], "title": title]]]
-            for item in conversation.messages {
-                var payload: [String: Any] = ["type": "message", "role": item.role,
-                    "content": [["type": item.role == "user" ? "input_text" : "output_text", "text": item.text]]]
-                if item.role == "user" {
+            func message(_ role: String, _ text: String, _ date: Date) {
+                var payload: [String: Any] = ["type": "message", "role": role,
+                    "content": [["type": role == "user" ? "input_text" : "output_text", "text": text]]]
+                if role == "user" {
                     payload["internal_chat_message_metadata_passthrough"] = ["content_item_kinds": ["user.text"]]
                 }
-                rows.append(["timestamp": stamp(item.date), "type": "response_item", "payload": payload])
-                let event: [String: Any] = item.role == "user"
-                    ? ["type": "user_message", "message": item.text, "images": [], "local_images": [],
+                rows.append(["timestamp": stamp(date), "type": "response_item", "payload": payload])
+                let event: [String: Any] = role == "user"
+                    ? ["type": "user_message", "message": text, "images": [], "local_images": [],
                        "audio": [], "local_audio": [], "text_elements": []]
-                    : ["type": "agent_message", "message": item.text, "phase": NSNull(), "memory_citation": NSNull()]
-                rows.append(["timestamp": stamp(item.date), "type": "event_msg", "payload": event])
+                    : ["type": "agent_message", "message": text, "phase": NSNull(), "memory_citation": NSNull()]
+                rows.append(["timestamp": stamp(date), "type": "event_msg", "payload": event])
+            }
+            // Completed tool pairs become native calls and outputs, so the model
+            // sees its own earlier tool use rather than labelled user text.
+            // Codex requires a JSON arguments string and a plain tool name; the
+            // originals ride along as provenance only when they had to change.
+            let native = Set(completedToolHistory(conversation.messages).filter(\.nativeTools).map(\.ordinal))
+            for (index, item) in conversation.messages.enumerated() {
+                guard native.contains(index) else { message(item.role, item.text, item.date); continue }
+                for block in item.blocks {
+                    var provenance: [String: Any] = [:]
+                    let payload: [String: Any]
+                    switch block {
+                    case .text(let text):
+                        message(item.role, text, item.date)
+                        continue
+                    case .toolUse(let id, let name, let input):
+                        let arguments = codexArguments(input)
+                        if arguments != input { provenance["input"] = input }
+                        if toolName(name) != name { provenance["name"] = name }
+                        payload = ["type": "function_call", "name": toolName(name), "arguments": arguments, "call_id": id]
+                    case .toolResult(let id, let text, let isError):
+                        payload = ["type": "function_call_output", "call_id": id, "output": text]
+                        if isError != isCodexToolError(text, payload: payload) { provenance["isError"] = isError }
+                    }
+                    var row: [String: Any] = ["timestamp": stamp(item.date), "type": "response_item", "payload": payload]
+                    if !provenance.isEmpty { row["kando_transfer"] = provenance }
+                    rows.append(row)
+                }
             }
             let day = String(stamp(now).prefix(10)).replacingOccurrences(of: "-", with: "/")
             let name = stamp(now).replacingOccurrences(of: ":", with: "-")
@@ -490,16 +790,7 @@ extension SessionConversion {
                 let nativeModel = ["providerID": providerID, "id": modelComponents[0],
                                    "variant": modelComponents.count == 2 ? modelComponents[1] : "default"]
                 let tokens: [String: Any] = ["input": 0, "output": 0, "reasoning": 0, "cache": ["read": 0, "write": 0]]
-                let messages: [[String: Any]] = conversation.messages.enumerated().map { offset, item in
-                    let id = openCodeID("msg", milliseconds: milliseconds - Int64(conversation.messages.count) - 1000 + Int64(offset))
-                    let time = Int64((item.date.timeIntervalSince1970 * 1000).rounded())
-                    if item.role == "user" {
-                        return ["id": id, "type": "user", "time": ["created": time], "text": item.text, "files": []]
-                    }
-                    return ["id": id, "type": "assistant", "time": ["created": time, "completed": time],
-                            "agent": "build", "model": nativeModel, "content": [["type": "text", "text": item.text]],
-                            "finish": "stop", "cost": 0, "tokens": tokens]
-                }
+                let messages = openCodeV2Messages(conversation.messages, model: nativeModel, tokens: tokens, now: milliseconds)
                 let info: [String: Any] = ["id": sessionID, "projectID": "global", "location": ["directory": directory],
                     "title": title, "model": nativeModel, "cost": 0, "tokens": tokens, "outcome": "succeeded",
                     "time": ["created": milliseconds, "updated": milliseconds, "idle": milliseconds]]
