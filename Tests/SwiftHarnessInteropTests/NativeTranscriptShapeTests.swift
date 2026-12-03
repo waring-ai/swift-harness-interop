@@ -3,8 +3,8 @@ import Testing
 @testable import SwiftHarnessInterop
 
 /// Shapes real transcripts take that the reviewed captures do not: forked
-/// branches, missing rows, failed and background tool steps, and code-mode
-/// scripts.
+/// branches, missing rows, failed and background tool steps, code-mode
+/// scripts, and results that arrive out of call order.
 @Suite struct NativeTranscriptShapeTests {
     // MARK: - Pairing
 
@@ -173,6 +173,38 @@ import Testing
         #expect(Self.results(conversation).first?.contains("SCRIPT_OUTPUT") == true)
         #expect(!conversation.messages.contains { $0.text.contains("NESTED_RESULT") })
         try Self.expectPaired(conversation)
+    }
+
+    // MARK: - Out-of-order results
+
+    /// A step-based destination keeps each output with its call, so a group
+    /// whose results arrived out of call order is written as labelled text,
+    /// and only that group.
+    @Test func outOfOrderResultsLabelOnlyTheirGroup() throws {
+        let start = Date(timeIntervalSince1970: 1_796_000_000)
+        func message(_ role: String, _ blocks: [TransferConversation.Block], _ offset: Double) -> TransferConversation.Message {
+            .init(role: role, text: TransferConversation.Block.readableText(blocks), date: start.addingTimeInterval(offset), blocks: blocks)
+        }
+        let source = TransferConversation(messages: [
+            .init(role: "user", text: "Look around", date: start),
+            message("assistant", [.toolUse(id: "call_a", name: "Read", input: #"{"path":"a"}"#)], 1),
+            message("user", [.toolResult(id: "call_a", text: "A", isError: false)], 2),
+            // Junie records whole seconds, so a fast group shares one time.
+            message("assistant", [.toolUse(id: "call_b", name: "Read", input: #"{"path":"b"}"#),
+                                  .toolUse(id: "call_c", name: "Search", input: #"{"query":"c"}"#)], 3),
+            message("user", [.toolResult(id: "call_c", text: "C", isError: false)], 3),
+            message("user", [.toolResult(id: "call_b", text: "B", isError: false)], 3),
+            .init(role: "assistant", text: "Done", date: start.addingTimeInterval(6)),
+        ])
+        let written = try SessionConversion.encode(
+            source, for: .openCode, sessionID: SessionConversion.newSessionID(for: .openCode),
+            directory: "/tmp/out-of-order", title: "Out of order", model: "provider/model",
+            openCodeFormat: HarnessTranscriptFormat.openCodeExportV2
+        )
+        let decoded = try SessionConversion.decode(written)
+        #expect(SessionConversion.matchesReadableHistory(decoded, source))
+        let native = decoded.messages.flatMap(\.blocks).filter(\.isTool)
+        #expect(native.count == 2)
     }
 
     // MARK: - Helpers

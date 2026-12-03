@@ -831,14 +831,71 @@ extension SessionConversion {
         if holds(native, withImages) { return native }
         // Images the destination could not hold exactly become placeholders
         // before tool history gives up its native form.
+        var attempt = withImages
+        var written = native
         if !withImages.images.isEmpty {
-            let folded = TransferConversation(messages: portable.messages.map { $0.foldingImages() })
-            let written = try write(folded)
-            if holds(written, folded) { return written }
+            attempt = TransferConversation(messages: portable.messages.map { $0.foldingImages() })
+            written = try write(attempt)
+            if holds(written, attempt) { return written }
+        }
+        // A step-based destination keeps each output with its call, so results
+        // that arrived out of call order come back reordered. Only the tool
+        // group where history first changes becomes labelled text, one group at
+        // a time, so the rest keeps its native form.
+        while attempt.messages.contains(where: { $0.blocks.contains(where: \.isTool) }) {
+            attempt = labellingToolGroup(at: readableDifference(written, conversation), in: attempt)
+            written = try write(attempt)
+            if holds(written, attempt) { return written }
         }
         return try write(TransferConversation(messages: conversation.messages.map {
             .init(role: $0.role, text: $0.text, date: $0.date)
         }))
+    }
+
+    /// Where a written transcript's readable history first departs from the
+    /// conversation, or the start when it cannot be read back.
+    private static func readableDifference(_ written: ArchivedTranscript, _ conversation: TransferConversation) -> Int {
+        guard let decoded = try? decode(written, requireReadableConversation: false) else { return 0 }
+        return firstReadableDifference(decoded, conversation) ?? conversation.messages.count
+    }
+
+    /// Writes as labelled text every message of the tool group that spans
+    /// `index`, or of the last group before it. A group is the messages joined
+    /// by shared call ids, with every message between its first and last.
+    private static func labellingToolGroup(at index: Int, in conversation: TransferConversation) -> TransferConversation {
+        let messages = conversation.messages
+        var spans: [String: ClosedRange<Int>] = [:]
+        for (position, message) in messages.enumerated() {
+            for block in message.blocks {
+                switch block {
+                case .toolUse(let id, _, _), .toolResult(let id, _, _):
+                    spans[id] = spans[id].map { min($0.lowerBound, position)...max($0.upperBound, position) } ?? position...position
+                case .text, .image: break
+                }
+            }
+        }
+        var group = spans.values.filter { $0.contains(index) }.reduce(nil as ClosedRange<Int>?) { merged, span in
+            merged.map { min($0.lowerBound, span.lowerBound)...max($0.upperBound, span.upperBound) } ?? span
+        }
+        if group == nil, let last = spans.values.filter({ $0.upperBound < index }).max(by: { $0.upperBound < $1.upperBound }) {
+            group = last
+        }
+        guard var range = group else {
+            return TransferConversation(messages: messages.map { .init(role: $0.role, text: $0.text, date: $0.date) })
+        }
+        // Calls that overlap the group belong to it too.
+        var grew = true
+        while grew {
+            grew = false
+            for span in spans.values where span.overlaps(range) && !(range.contains(span.lowerBound) && range.contains(span.upperBound)) {
+                range = min(range.lowerBound, span.lowerBound)...max(range.upperBound, span.upperBound)
+                grew = true
+            }
+        }
+        return TransferConversation(messages: messages.enumerated().map { position, message in
+            guard range.contains(position), message.blocks.contains(where: \.isTool) else { return message }
+            return .init(role: message.role, text: message.text, date: message.date)
+        })
     }
 
     /// Destinations whose transcripts carry images to the model. OpenCode's

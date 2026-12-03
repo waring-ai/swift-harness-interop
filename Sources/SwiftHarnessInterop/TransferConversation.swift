@@ -187,6 +187,13 @@ public nonisolated enum SessionConversion {
     /// compare in their portable form, the one native encoders write, and
     /// images as the placeholder a destination without images shows.
     public static func matchesReadableHistory(_ actual: TransferConversation, _ expected: TransferConversation) -> Bool {
+        firstReadableDifference(actual, expected) == nil
+    }
+
+    /// The index of the first expected message the actual history does not
+    /// carry as `matchesReadableHistory` reads it, `expected.messages.count`
+    /// when the actual history has more, or nil when they match.
+    static func firstReadableDifference(_ actual: TransferConversation, _ expected: TransferConversation) -> Int? {
         typealias Unit = (role: String, text: String, date: Date)
         func same(_ lhs: Unit, _ rhs: Unit) -> Bool {
             lhs.role == rhs.role && lhs.text == rhs.text && abs(lhs.date.timeIntervalSince(rhs.date)) < 0.001_001
@@ -197,16 +204,16 @@ public nonisolated enum SessionConversion {
         }
         let found = actual.messages.map { $0.foldingImages() }.flatMap(units)
         var cursor = 0
-        for message in expected.messages.map({ $0.foldingImages() }) {
+        for (index, message) in expected.messages.map({ $0.foldingImages() }).enumerated() {
             if cursor < found.count, same(found[cursor], (message.role, message.text, message.date)) {
                 cursor += 1
                 continue
             }
             let wanted = units(message)
             guard cursor + wanted.count <= found.count,
-                  zip(found[cursor...], wanted).allSatisfy(same) else { return false }
+                  zip(found[cursor...], wanted).allSatisfy(same) else { return index }
             cursor += wanted.count
         }
-        return cursor == found.count
+        return cursor == found.count ? nil : expected.messages.count
     }
 }
