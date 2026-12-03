@@ -156,7 +156,15 @@ extension SessionConversion {
                 && $0["isVirtual"] as? Bool != true
                 && !($0["uuid"] as? String ?? "").isEmpty
         })?["uuid"] as? String
-        let context = hasParentPointers ? claudeContext(from: leaf, indexed: indexed, positions: latestIndexes) : [:]
+        let mainline = rows.enumerated().compactMap { index, row -> (index: Int, id: String)? in
+            guard row["isSidechain"] as? Bool != true, let id = row["uuid"] as? String else { return nil }
+            return (index, id)
+        }
+        var context = hasParentPointers
+            ? claudeContext(from: leaf, indexed: indexed, positions: latestIndexes, mainline: mainline) : [:]
+        if hasParentPointers {
+            context.merge(claudeOffBranchResults(rows, branch: context, positions: latestIndexes)) { current, _ in current }
+        }
         let decoded: [(order: Double, message: TransferConversation.Message)] = rows.enumerated().compactMap { index, row in
             // Virtual rows are display-only copies of tool calls made inside a
             // REPL script; the model saw only the script's own call and result.
@@ -230,11 +238,19 @@ extension SessionConversion {
     /// Walks the active branch back from its leaf, ranking each row by file
     /// position. A compaction boundary ends the branch, but Claude keeps the
     /// boundary's preserved segment in context directly after the summary
-    /// (the anchor), so those earlier rows are ranked just after it.
+    /// (the anchor), so those earlier rows are ranked just after it. A session
+    /// forked from a compacted one copies the segment after its anchor, where
+    /// file position already orders it alongside the rows the walk reached.
+    ///
+    /// A parent missing from the file (a row Claude never wrote, such as the
+    /// result of a `Poll` sent beside a REPL call) would end the branch and
+    /// drop everything before it, though the model saw all of it; the walk
+    /// continues from the main-thread row written just before the orphan.
     private static func claudeContext(
         from leaf: String?,
         indexed: [String: [String: Any]],
-        positions: [String: Int]
+        positions: [String: Int],
+        mainline: [(index: Int, id: String)]
     ) -> [String: Double] {
         var ranks: [String: Double] = [:]
         var next = leaf
@@ -256,12 +272,62 @@ extension SessionConversion {
                             cursor = parent
                         }
                     }
+                    let anchorPosition = positions[anchor] ?? 0
                     for (offset, uuid) in preserved.enumerated() where ranks[uuid] == nil {
-                        ranks[uuid] = anchorRank + Double(offset + 1) / Double(preserved.count + 1)
+                        if let position = positions[uuid], position > anchorPosition {
+                            ranks[uuid] = Double(position)
+                        } else {
+                            ranks[uuid] = anchorRank + Double(offset + 1) / Double(preserved.count + 1)
+                        }
                     }
                 }
             }
             next = row?["parentUuid"] as? String
+            if let parent = next, indexed[parent] == nil, let position = positions[id] {
+                next = mainline.last { $0.index < position }?.id
+            }
+        }
+        return ranks
+    }
+
+    /// REPL mode records a script call and the `Poll` sent with it as two
+    /// assistant rows, the second parented to the first, but parents the
+    /// script's result to the first while the branch continues from the
+    /// `Poll` result. The model saw that result, so it rejoins the branch:
+    /// ranked at its file position after its call, or just after a call in a
+    /// compaction's preserved segment, whose ranks are not file positions.
+    /// Only rows answering every call they name, each on the branch and
+    /// unanswered there, rejoin; a rewound or edited branch's calls are off it.
+    private static func claudeOffBranchResults(
+        _ rows: [[String: Any]],
+        branch: [String: Double],
+        positions: [String: Int]
+    ) -> [String: Double] {
+        func current(_ index: Int, _ row: [String: Any]) -> (id: String, parts: [[String: Any]])? {
+            guard row["isSidechain"] as? Bool != true, row["isMeta"] as? Bool != true, row["isVirtual"] as? Bool != true,
+                  let id = row["uuid"] as? String, positions[id] == index,
+                  let parts = (row["message"] as? [String: Any])?["content"] as? [[String: Any]] else { return nil }
+            return (id, parts)
+        }
+        var calls: [String: (rank: Double, index: Int)] = [:]
+        var answered: Set<String> = []
+        for (index, row) in rows.enumerated() {
+            guard let (id, parts) = current(index, row), let rank = branch[id] else { continue }
+            for part in parts {
+                if part["type"] as? String == "tool_use", let call = part["id"] as? String { calls[call] = (rank, index) }
+                if part["type"] as? String == "tool_result", let call = part["tool_use_id"] as? String { answered.insert(call) }
+            }
+        }
+        var ranks: [String: Double] = [:]
+        for (index, row) in rows.enumerated() where row["type"] as? String == "user" {
+            guard let (id, parts) = current(index, row), branch[id] == nil, !parts.isEmpty else { continue }
+            let answers = parts.compactMap { $0["type"] as? String == "tool_result" ? $0["tool_use_id"] as? String : nil }
+            guard answers.count == parts.count, Set(answers).isDisjoint(with: answered),
+                  let call = answers.compactMap({ calls[$0] }).max(by: { $0.rank < $1.rank }),
+                  answers.allSatisfy({ calls[$0] != nil }), index > call.index else { continue }
+            let atFilePosition = call.rank == Double(call.index)
+            ranks[id] = atFilePosition ? Double(index) : call.rank + Double(index - call.index) * 1e-9
+            answered.formUnion(answers)
         }
         return ranks
     }

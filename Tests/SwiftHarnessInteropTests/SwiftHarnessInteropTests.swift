@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SwiftHarnessInterop
 
-private nonisolated enum NativeTranscriptCorpus {
+nonisolated enum NativeTranscriptCorpus {
     struct Capture: Decodable, Sendable {
         var agent: HarnessAgent
         var version: String
