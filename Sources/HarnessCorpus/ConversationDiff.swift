@@ -143,23 +143,24 @@ enum SourceHeuristics {
                 ))
             }
         }
-        var calls: Set<String> = [], results: Set<String> = []
-        for message in messages {
-            for block in message.blocks {
-                switch block {
-                case .toolUse(let id, _, _): calls.insert(id)
-                case .toolResult(let id, _, _): results.insert(id)
-                case .text, .image: break
-                }
-            }
+        // A lost or misplaced result changes what the model was shown; an
+        // interrupted call was never answered natively either.
+        let pairing = ToolPairing(messages)
+        if let first = pairing.lost.first {
+            findings.append(.init(check: "source", severity: .mismatch, summary: "tool calls without results",
+                                  detail: "\(pairing.lost.count) of \(pairing.calls); first \(first)"))
         }
-        if !calls.subtracting(results).isEmpty {
-            findings.append(.init(check: "source", severity: .warning, summary: "tool calls without results",
-                                  detail: "\(calls.subtracting(results).count) of \(calls.count)"))
+        if !pairing.interrupted.isEmpty {
+            findings.append(.init(check: "source", severity: .warning, summary: "interrupted tool calls",
+                                  detail: "\(pairing.interrupted.count) of \(pairing.calls)"))
         }
-        if !results.subtracting(calls).isEmpty {
-            findings.append(.init(check: "source", severity: .warning, summary: "tool results without calls",
-                                  detail: "\(results.subtracting(calls).count) of \(results.count)"))
+        if let first = pairing.early.first {
+            findings.append(.init(check: "source", severity: .mismatch, summary: "tool results before their calls",
+                                  detail: "\(pairing.early.count) of \(pairing.calls); first \(first)"))
+        }
+        if let first = pairing.orphaned.first {
+            findings.append(.init(check: "source", severity: .mismatch, summary: "tool results without calls",
+                                  detail: "\(pairing.orphaned.count); first \(first)"))
         }
         let attachments = messages.filter { $0.text.contains("[Attachment omitted") }
         if let first = attachments.first {

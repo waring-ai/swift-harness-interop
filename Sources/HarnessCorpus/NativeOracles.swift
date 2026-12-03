@@ -45,6 +45,7 @@ enum NativeOracles {
             prompts.append(text)
         }
         var findings = missing(prompts, in: decoded, check: "oracle")
+        findings += droppedResults(claudeResults(rows), in: decoded)
         let leaked = decoded.messages.flatMap(\.blocks).filter { block in
             switch block {
             case .toolUse(let id, _, _), .toolResult(let id, _, _): virtualIDs.contains(id)
@@ -78,7 +79,8 @@ enum NativeOracles {
                 let payload = row["payload"] as? [String: Any] ?? [:]
                 guard let message = payload["message"] as? String, !message.isEmpty else { continue }
                 switch payload["type"] as? String {
-                case "user_message": prompts.append(message)
+                // Older Codex versions echo injected setup as a user message.
+                case "user_message" where !codexSetupPrefixes.contains(where: message.hasPrefix): prompts.append(message)
                 case "agent_message": replies.append(message)
                 default: break
                 }
@@ -125,6 +127,36 @@ enum NativeOracles {
 
     // MARK: - Helpers
 
+    /// Ids of tool results Claude recorded in the main conversation. Virtual
+    /// rows echo a REPL script's inner calls; request blobs repeat ids.
+    private static func claudeResults(_ rows: [[String: Any]]) -> Set<String> {
+        var ids: Set<String> = []
+        for row in rows where row["type"] as? String == "user" && row["uuid"] is String
+            && row["isSidechain"] as? Bool != true && row["isVirtual"] as? Bool != true {
+            let parts = (row["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            for part in parts where part["type"] as? String == "tool_result" {
+                if let id = part["tool_use_id"] as? String { ids.insert(id) }
+            }
+        }
+        return ids
+    }
+
+    /// A native result whose call the decoder kept belongs beside it.
+    private static func droppedResults(_ native: Set<String>, in decoded: TransferConversation) -> [Finding] {
+        var calls: Set<String> = [], results: Set<String> = []
+        for block in decoded.messages.flatMap(\.blocks) {
+            switch block {
+            case .toolUse(let id, _, _): calls.insert(id)
+            case .toolResult(let id, _, _): results.insert(id)
+            case .text, .image: break
+            }
+        }
+        let dropped = native.intersection(calls).subtracting(results)
+        guard let first = dropped.sorted().first else { return [] }
+        return [.init(check: "oracle", severity: .mismatch, summary: "native tool results dropped",
+                      detail: "\(dropped.count) of \(calls.count); first \(first)")]
+    }
+
     private static func missing(
         _ expected: [String],
         in decoded: TransferConversation,
@@ -144,8 +176,15 @@ enum NativeOracles {
         )]
     }
 
+    /// Setup the Codex decoder leaves out of the readable history.
+    private static let codexSetupPrefixes = [
+        "# AGENTS.md instructions", "<environment_context>", "<permissions instructions>", "<turn_aborted>"
+    ]
+
+    /// Harnesses join a message's text parts differently, so only the words
+    /// and their order count.
     private static func normalized(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     private static func records(_ data: Data) -> [[String: Any]] {
