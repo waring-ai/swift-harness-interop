@@ -3,7 +3,8 @@ import Testing
 @testable import SwiftHarnessInterop
 
 /// Shapes real transcripts take that the reviewed captures do not: forked
-/// branches, missing rows and code-mode scripts.
+/// branches, missing rows, failed and background tool steps, and code-mode
+/// scripts.
 @Suite struct NativeTranscriptShapeTests {
     // MARK: - Pairing
 
@@ -96,6 +97,41 @@ import Testing
         let conversation = try SessionConversion.decode(Self.claude(rows))
         #expect(Self.results(conversation) == ["SCRIPT_RESULT", "POLL_RESULT"])
         #expect(conversation.messages.last?.text == "Done")
+        try Self.expectPaired(conversation)
+    }
+
+    // MARK: - Antigravity steps
+
+    /// A failed step keeps only its error, which answers the call.
+    @Test func antigravityFailedStepAnswersItsCall() throws {
+        let error = AntigravityWire.field(2, "file does not exist") + AntigravityWire.field(3, "file does not exist")
+        let conversation = try Self.antigravity(status: 7) { step in
+            step.replace(140, with: nil)
+            step.replace(47, with: nil)
+            step.replace(31, with: error)
+        }
+        let result = try #require(Self.resultBlocks(conversation).first)
+        #expect(result.text == "file does not exist")
+        #expect(result.isError)
+        try Self.expectPaired(conversation)
+    }
+
+    /// A command moved to a background task answers with the runtime's notice.
+    @Test func antigravityBackgroundTaskAnswersItsCall() throws {
+        let task = AntigravityWire.field(1, "trajectory/task-2")
+            + AntigravityWire.field(2, "file:///brain/task-2.log")
+            + AntigravityWire.field(4, "printf probe")
+        let conversation = try Self.antigravity(status: 3) { step in
+            step.replace(140, with: nil)
+            step.replace(47, with: nil)
+            step.replace(148, with: task)
+        }
+        let result = try #require(Self.resultBlocks(conversation).first)
+        #expect(result.text == """
+            Tool is running as a background task with task id: trajectory/task-2
+            Task Description: printf probe
+            Task logs are available at: file:///brain/task-2.log
+            """)
         try Self.expectPaired(conversation)
     }
 
@@ -202,5 +238,28 @@ import Testing
             agentSessionID: claudeSession,
             files: [.init(path: "project/\(claudeSession).jsonl", data: try jsonl(rows))]
         )
+    }
+
+    /// The Antigravity capture with its one tool step rewritten.
+    private static func antigravity(
+        status: Int64,
+        _ rewrite: (inout AntigravityWire) -> Void
+    ) throws -> TransferConversation {
+        var archive = try NativeTranscriptCorpus.archive("antigravity-1.3.4")
+        let index = try #require(archive.files.firstIndex { $0.path.hasSuffix(".db") })
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("agy-shape-\(UUID()).db")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try archive.files[index].data.write(to: url)
+        do {
+            let db = try InteropSQLiteConnection(url: url)
+            var payload: Data?
+            try db.query("SELECT step_payload FROM steps WHERE step_type = 132") { payload = $0.blob(0) }
+            var step = try AntigravityWire(try #require(payload))
+            rewrite(&step)
+            try db.run("UPDATE steps SET step_payload = ?, status = ? WHERE step_type = 132",
+                       [.blob(step.data), .integer(status)])
+        }
+        archive.files[index].data = try Data(contentsOf: url)
+        return try SessionConversion.decode(archive)
     }
 }

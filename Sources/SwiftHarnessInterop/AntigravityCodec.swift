@@ -299,7 +299,18 @@ public nonisolated enum AntigravityTranscriptCodec {
                 }
             } else if let native = step.message(5)?.message(4)?.text(1), let identity = calls[native] {
                 let result = step.message(140)?.message(2)
-                var text = result?.text(1) ?? step.message(47)?.text(3)
+                // A failed step records no output, only its error (field 31). A
+                // command moved to a background task (field 148) answers with
+                // the runtime's notice; its output arrives later as a message.
+                let failure = step.message(31).flatMap { $0.text(3) ?? $0.text(2) }
+                let background = step.message(148).flatMap { task -> String? in
+                    guard let taskID = task.text(1) else { return nil }
+                    var notice = "Tool is running as a background task with task id: " + taskID
+                    if let description = task.text(4) { notice += "\nTask Description: " + description }
+                    if let log = task.text(2) { notice += "\nTask logs are available at: " + log }
+                    return notice
+                }
+                var text = result?.text(1) ?? step.message(47)?.text(3) ?? background ?? failure
                 if let uri = result?.text(7), let range = uri.range(of: "/brain/" + id + "/") {
                     let path = "brain/" + id + "/" + uri[range.upperBound...]
                     let decoded = path.removingPercentEncoding ?? path
