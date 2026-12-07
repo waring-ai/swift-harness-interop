@@ -944,7 +944,7 @@ extension SessionConversion {
 
     /// Destinations whose transcripts carry images to the model. OpenCode's
     /// v1 export keeps labelled tool text, so its images stay placeholders too.
-    private static func holdsImages(_ agent: HarnessAgent, openCodeFormat: String) -> Bool {
+    static func holdsImages(_ agent: HarnessAgent, openCodeFormat: String) -> Bool {
         switch agent {
         case .claudeCode, .codex, .kiro: return true
         case .openCode: return openCodeFormat == HarnessTranscriptFormat.openCodeExportV2

@@ -365,9 +365,9 @@ nonisolated enum NativeTranscriptCorpus {
     // MARK: - Images
 
     /// A 64×32 PNG, green on the left and blue on the right.
-    private static let swatch = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAIAAAAt/+nTAAAAP0lEQVR4nO3PQQ0AMAwDsUAolPF/DcqgDEU+laUDcE5uqs151br3AAAAAAAAAAAAAAAAAAAAAAAAAAAAACsBHyEOgGrAhVpMAAAAAElFTkSuQmCC"
+    static let swatch = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAgCAIAAAAt/+nTAAAAP0lEQVR4nO3PQQ0AMAwDsUAolPF/DcqgDEU+laUDcE5uqs151br3AAAAAAAAAAAAAAAAAAAAAAAAAAAAACsBHyEOgGrAhVpMAAAAAElFTkSuQmCC"
 
-    private static func imageConversation(images: Int = 1) -> TransferConversation {
+    static func imageConversation(images: Int = 1) -> TransferConversation {
         let start = Date(timeIntervalSince1970: 1_795_000_000)
         let prompt: [TransferConversation.Block] = [.text("[Image #1] The dashboard.")]
             + Array(repeating: .image(mediaType: "image/png", data: swatch), count: images)
