@@ -48,6 +48,10 @@ if CommandLine.arguments.dropFirst().first == "decode" {
     try ConvertCommand.decode(Array(CommandLine.arguments.dropFirst(2)))
     exit(0)
 }
+if CommandLine.arguments.dropFirst().first == "history" {
+    try await HistoryCommand.run(Array(CommandLine.arguments.dropFirst(2)))
+    exit(0)
+}
 if CommandLine.arguments.dropFirst().first == "convert" {
     try ConvertCommand.run(Array(CommandLine.arguments.dropFirst(2)))
     exit(0)

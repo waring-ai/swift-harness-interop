@@ -19,7 +19,8 @@ Pure Swift codec and common transfer envelope library for agentic coding harness
 - **`ArchivedTranscript`**: In-memory bundle of relative file paths and raw byte payloads (`[ArchivedTranscript.File]`) representing a single harness session transcript.
 - **`TransferConversation`**: Portable conversation projection (`[Message]` with optional structured `.text`, `.toolUse`, and `.toolResult` `Block`s) stripped of private reasoning and harness-internal setup instructions.
 - **`SessionTransferDocument`**: Lossless common transfer container (`kando.session.v1`) holding both the original `ArchivedTranscript` and the projected `TransferConversation`, verified with independent SHA-256 digests (`nativeSHA256` and `conversationSHA256`).
-- **`SessionConversion`**: High-level entry point to `decode(_:)`, `encode(_:for:sessionID:directory:title:model:now:openCodeFormat:)`, `export(_:)`, and `restore(_:for:sessionID:directory:title:model:openCodeFormat:)`.
+- **`SessionHistory`**: Everything a session recorded, for reading: the main thread including turns before a compaction, a marker per compaction, and each subagent's transcript (see Session History).
+- **`SessionConversion`**: High-level entry point to `history(_:)`, `decode(_:)`, `encode(_:for:sessionID:directory:title:model:now:openCodeFormat:)`, `export(_:)`, and `restore(_:for:sessionID:directory:title:model:openCodeFormat:)`.
 - **Wire & Format Codecs**:
   - `AntigravityTranscriptCodec`, `AntigravityTranscript`, `AntigravityWire`, `AntigravityClone`
   - `KiroTranscriptCodec`, `KiroTranscript`
@@ -46,3 +47,33 @@ let restoredForClaude = try SessionConversion.restore(
     title: "Restored Session"
 )
 ```
+
+## Session History
+
+`decode` returns what the model has in context, which is what a transfer or resume carries: after a compaction that is the summary and what followed, and never a subagent's own turns. To show, search or index a session, use `history`. It keeps the turns a compaction dropped, marks each compaction, and reads every subagent's transcript. It never feeds a transfer.
+
+```swift
+// A native archive or a `kando.session.v1` one.
+let history = try SessionConversion.history(archive)
+
+history.messages                  // the main thread in full, oldest first
+for compaction in history.compactions {
+    compaction.messageIndex       // messages[..<messageIndex] came before it; 0 means the earlier turns are in another session
+    compaction.summary            // nil where the harness stores it unreadable
+}
+for agent in history.subagents {  // history.allSubagents also lists nested agents
+    agent.toolCallID              // the call among the parent's messages that started it, when one is recorded
+    agent.messageIndex            // where it started among the parent's messages
+    agent.history                 // its own messages, compactions and subagents
+}
+```
+
+| Harness | Compactions | Subagents |
+| --- | --- | --- |
+| Claude Code | Each `compact_boundary`, with its summary | `subagents/agent-*.jsonl`, linked by the meta's `toolUseId` and nested by `parentAgentId` |
+| OpenAI Codex | Each `compacted` row; the summary is encrypted | Child rollouts archived with the parent, linked by `agent_path` |
+| Antigravity | Each checkpoint step, with the summary from the diagnostic log | Conversations named in `brain/<id>/.system_generated/subagents` |
+| JetBrains Junie | None: the event log is never compacted | Events of agents other than the main one |
+| OpenCode, Kiro | None recorded | None archived |
+
+`swift run -c release harness-corpus history [--agent NAME] [--card PREFIX]` prints, for every transcript in Kando's archive, a digest of what `decode` returns and what `history` adds. Two runs with the same digest column carry the same conversation on transfer.

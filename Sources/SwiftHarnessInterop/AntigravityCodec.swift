@@ -200,6 +200,13 @@ public nonisolated enum AntigravityTranscriptCodec {
     }
 
     public static func decode(_ archive: ArchivedTranscript) throws -> TransferConversation {
+        try staged(archive) { root in
+            .init(messages: try entries(id: archive.agentSessionID, root: root).map(\.message))
+        }
+    }
+
+    /// Writes the archive's files under a scratch root for as long as `body` reads them.
+    static func staged<Value>(_ archive: ArchivedTranscript, _ body: (URL) throws -> Value) throws -> Value {
         let id = archive.agentSessionID
         guard archive.format == format else { throw AntigravityWire.invalid }
         try validateID(id)
@@ -231,7 +238,7 @@ public nonisolated enum AntigravityTranscriptCodec {
             try file.data.write(to: target)
         }
         guard ids.contains(id) else { throw AntigravityWire.invalid }
-        return .init(messages: try entries(id: id, root: scratch).map(\.message))
+        return try body(scratch)
     }
 
     public static func entries(id: String, root: URL) throws -> [AntigravityTranscript.Entry] {

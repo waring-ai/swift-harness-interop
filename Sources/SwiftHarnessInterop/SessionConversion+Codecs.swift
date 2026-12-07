@@ -1,7 +1,7 @@
 import Foundation
 
 extension SessionConversion {
-    private static func records(_ data: Data) throws -> [[String: Any]] {
+    static func records(_ data: Data) throws -> [[String: Any]] {
         try data.split(separator: 10).map {
             guard let record = try JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] else {
                 throw SessionConversionError("The transcript contains an incomplete record. Try again when the agent is idle.")
@@ -10,7 +10,7 @@ extension SessionConversion {
         }
     }
 
-    private static func date(_ value: Any?) -> Date {
+    static func date(_ value: Any?) -> Date {
         (value as? String).flatMap(HarnessDate.parse) ?? Date(timeIntervalSince1970: 0)
     }
 
@@ -138,10 +138,31 @@ extension SessionConversion {
     }
 
     static func claude(_ archive: ArchivedTranscript) throws -> [TransferConversation.Message] {
+        let rows = try claudeMainRows(archive)
+        return claudeThread(rows, companions: archive.files, walk: claudeContext).messages.map(\.message)
+    }
+
+    static func claudeMainRows(_ archive: ArchivedTranscript) throws -> [[String: Any]] {
         guard let file = archive.files.first(where: { $0.path.lowercased().hasSuffix("/\(archive.agentSessionID.lowercased()).jsonl") }) else {
             throw SessionConversionError("The main Claude transcript is missing.")
         }
-        let rows = try records(file.data)
+        return try records(file.data)
+    }
+
+    /// Chooses the rows of a thread that belong to the conversation and ranks
+    /// them, given the leaf, the rows by id, their file positions and the
+    /// thread's rows in file order.
+    typealias ClaudeWalk = (String?, [String: [String: Any]], [String: Int], [(index: Int, id: String)]) -> [String: Double]
+
+    /// One thread's rows as messages in conversation order, each with the
+    /// file row it came from, and the rank the walk gave every row it kept.
+    /// `claudeContext` keeps what the model has in context; a history walks
+    /// further (`claudeHistoryContext`).
+    static func claudeThread(
+        _ rows: [[String: Any]],
+        companions: [ArchivedTranscript.File],
+        walk: ClaudeWalk
+    ) -> (messages: [(row: Int, message: TransferConversation.Message)], ranks: [String: Double]) {
         let indexed = Dictionary(rows.compactMap { row -> (String, [String: Any])? in
             guard let id = row["uuid"] as? String else { return nil }; return (id, row)
         }, uniquingKeysWith: { _, new in new })
@@ -160,12 +181,11 @@ extension SessionConversion {
             guard row["isSidechain"] as? Bool != true, let id = row["uuid"] as? String else { return nil }
             return (index, id)
         }
-        var context = hasParentPointers
-            ? claudeContext(from: leaf, indexed: indexed, positions: latestIndexes, mainline: mainline) : [:]
+        var context = hasParentPointers ? walk(leaf, indexed, latestIndexes, mainline) : [:]
         if hasParentPointers {
             context.merge(claudeOffBranchResults(rows, branch: context, positions: latestIndexes)) { current, _ in current }
         }
-        let decoded: [(order: Double, message: TransferConversation.Message)] = rows.enumerated().compactMap { index, row in
+        let decoded: [(order: Double, row: Int, message: TransferConversation.Message)] = rows.enumerated().compactMap { index, row in
             // Virtual rows are display-only copies of tool calls made inside a
             // REPL script; the model saw only the script's own call and result.
             guard row["isMeta"] as? Bool != true, row["isSidechain"] as? Bool != true, row["isVirtual"] as? Bool != true,
@@ -205,7 +225,7 @@ extension SessionConversion {
             let originalBlocks = blocks
             // A saved full output belongs to the result that points at it, not to
             // a later call whose input happens to name the file.
-            for companion in archive.files where role == "user" && companion.path.contains("/tool-results/") {
+            for companion in companions where role == "user" && companion.path.contains("/tool-results/") {
                 let suffix = companion.path.split(separator: "/").dropFirst().joined(separator: "/")
                 if originalText.contains(suffix), let full = String(data: companion.data, encoding: .utf8) {
                     let supplement = "[Archived full tool result]\n" + full
@@ -229,10 +249,10 @@ extension SessionConversion {
                 }
             }
             if !blocks.isEmpty { text = TransferConversation.Block.readableText(blocks, separator: separator) }
-            return text.isEmpty ? nil : (provenance["ordinal"].flatMap { $0 as? Int }.map(Double.init) ?? rank,
+            return text.isEmpty ? nil : (provenance["ordinal"].flatMap { $0 as? Int }.map(Double.init) ?? rank, index,
                 .init(role: role, text: text, date: date(row["timestamp"]), blocks: blocks))
         }
-        return decoded.sorted { $0.order < $1.order }.map(\.message)
+        return (decoded.sorted { $0.order < $1.order }.map { ($0.row, $0.message) }, context)
     }
 
     /// Walks the active branch back from its leaf, ranking each row by file
@@ -367,6 +387,12 @@ extension SessionConversion {
     }
 
     static func codex(_ archive: ArchivedTranscript) throws -> [TransferConversation.Message] {
+        try codexThread(try codexRollouts(archive), id: archive.agentSessionID).messages
+    }
+
+    /// Every rollout in the archive by thread id: the session's own, the
+    /// threads it was forked from and the subagents it spawned.
+    static func codexRollouts(_ archive: ArchivedTranscript) throws -> [String: [[String: Any]]] {
         var sessions: [String: [[String: Any]]] = [:]
         for file in archive.files where file.path.hasSuffix(".jsonl") || file.path.hasSuffix(".jsonl.zst") {
             guard let data = file.path.hasSuffix(".zst") ? CodexRollout.decodeCompressed(file.data) : file.data else {
@@ -377,6 +403,16 @@ extension SessionConversion {
                 sessions[id] = rows
             }
         }
+        return sessions
+    }
+
+    /// One thread's messages and where it compacted. A subagent forked with
+    /// its parent's turns starts at `start`, the ordinal of its own first row.
+    static func codexThread(
+        _ sessions: [String: [[String: Any]]],
+        id thread: String,
+        from start: Int? = nil
+    ) throws -> (messages: [TransferConversation.Message], compactions: [SessionHistory.Compaction]) {
         func expanded(_ id: String, before: Int? = nil, seen: Set<String> = []) throws -> [[String: Any]] {
             guard !seen.contains(id), let rows = sessions[id] else { throw SessionConversionError("A Codex fork ancestor is missing or cyclic.") }
             var result: [[String: Any]] = []
@@ -391,8 +427,10 @@ extension SessionConversion {
             return result
         }
         var result: [TransferConversation.Message] = []
+        var compactions: [SessionHistory.Compaction] = []
         var emitted: Set<String> = []
-        let rows = try expanded(archive.agentSessionID)
+        var rows = try expanded(thread)
+        if let start { rows.removeAll { ($0["ordinal"] as? Int).map { $0 < start } ?? false } }
         var rawCalls: Set<String> = [], rawResults: Set<String> = [], presentationCalls: Set<String> = []
         for row in rows {
             guard let payload = row["payload"] as? [String: Any] else { continue }
@@ -430,6 +468,12 @@ extension SessionConversion {
         for row in rows {
             guard let payload = row["payload"] as? [String: Any] else { continue }
             let stamp = date(row["timestamp"])
+            if row["type"] as? String == "compacted" {
+                // The rows before it stay in the rollout; only the model's context was replaced.
+                let summary = (payload["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                compactions.append(.init(messageIndex: result.count, date: stamp, summary: summary))
+                continue
+            }
             if row["type"] as? String == "response_item" {
                 let type = payload["type"] as? String ?? ""
                 let id = payload["call_id"] as? String ?? payload["id"] as? String ?? UUID().uuidString
@@ -520,7 +564,7 @@ extension SessionConversion {
                 }
             }
         }
-        return result
+        return (result, compactions)
     }
 
     private static func compareOpenCodeIDs(_ lhs: String, _ rhs: String) -> ComparisonResult {

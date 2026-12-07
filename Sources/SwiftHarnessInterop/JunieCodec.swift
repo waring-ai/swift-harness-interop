@@ -315,10 +315,17 @@ public nonisolated struct JunieEventTranscript: Sendable {
     private var positions: [String: Int] = [:]
     private var partial = Data()
     public private(set) var offset: UInt64 = 0
-    private var task = "initial"
+    private(set) var task = "initial"
     private var output: [String: String] = [:]
+    /// The subagent whose events become entries; the main agent's when nil.
+    private var subagent: (task: String, id: String)?
 
     public init() {}
+
+    /// Reads one subagent's turns out of the same event stream.
+    init(following id: String, inTask task: String) {
+        subagent = (task, id)
+    }
 
     public mutating func append(_ data: Data, requireComplete: Bool = false) throws {
         partial.append(data)
@@ -353,16 +360,22 @@ public nonisolated struct JunieEventTranscript: Sendable {
         case "UserPromptEvent":
             let text = row["presentablePrompt"] as? String ?? row["prompt"] as? String ?? ""
             let id = row["requestId"] as? String ?? "prompt-\(endOffset)"
-            if !text.isEmpty {
+            // A person prompts the main agent; a subagent's prompt comes from the agent that spawned it.
+            if !text.isEmpty, subagent == nil {
                 put("user:" + id, role: "user", text: text, date: date)
             }
         case "TaskStartedEvent":
             task = row["taskId"] as? String ?? "task-\(endOffset)"
         case "SessionA2uxEvent":
             guard let event = row["event"] as? [String: Any], let native = event["agentEvent"] as? [String: Any] else { return }
-            if let agent = native["agent"] as? [String: Any],
-               agent["kind"] as? String != "MainAgent" { return }
             let eventTask = (row["taskId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? task
+            let agent = native["agent"] as? [String: Any]
+            let isMain = agent.map { $0["kind"] as? String == "MainAgent" } ?? true
+            if let subagent {
+                guard !isMain, agent?["id"] as? String == subagent.id, eventTask == subagent.task else { return }
+            } else if !isMain {
+                return
+            }
             let step = eventTask + ":" + (native["stepId"] as? String ?? "main")
             if let transfer = row["kandoTransfer"] as? [String: Any], let id = transfer["id"] as? String {
                 if let name = transfer["name"] as? String, let input = transfer["input"] as? String {
@@ -380,7 +393,14 @@ public nonisolated struct JunieEventTranscript: Sendable {
             case "ResultBlockUpdatedEvent":
                 let text = native["result"] as? String ?? ""
                 put("result:" + step, role: "assistant", text: text, date: date)
-            case "TerminalBlockUpdatedEvent", "ToolBlockUpdatedEvent", "ViewFilesBlockUpdatedEvent", "FileChangesBlockUpdatedEvent":
+            case "MarkdownBlockUpdatedEvent":
+                // A subagent's prompt and its reply arrive as Markdown blocks.
+                guard subagent != nil else { break }
+                let isRequest = (native["stepId"] as? String ?? "").hasSuffix("-request")
+                put((isRequest ? "user:" : "result:") + step, role: isRequest ? "user" : "assistant",
+                    text: native["text"] as? String ?? "", date: date)
+            case "TerminalBlockUpdatedEvent", "ToolBlockUpdatedEvent", "ViewFilesBlockUpdatedEvent", "FileChangesBlockUpdatedEvent",
+                 "McpBlockUpdatedEvent":
                 let kind = native["kind"] as? String ?? ""
                 let name: String, input: [String: Any]
                 let hasInput: Bool
@@ -393,6 +413,12 @@ public nonisolated struct JunieEventTranscript: Sendable {
                 } else if kind == "FileChangesBlockUpdatedEvent" {
                     name = "Edit"; input = ["changes": native["changes"] ?? []]
                     hasInput = !((native["changes"] as? [Any]) ?? []).isEmpty
+                } else if kind == "McpBlockUpdatedEvent" {
+                    // The input is the call's JSON as text; `details` ends as Junie's account of the result.
+                    let text = native["input"] as? String ?? ""
+                    name = native["toolName"] as? String ?? "mcp"
+                    input = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? ["input": text]
+                    hasInput = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 } else {
                     name = native["toolType"] as? String ?? "Tool"
                     input = ["input": native["text"] ?? "", "details": native["details"] ?? ""]
