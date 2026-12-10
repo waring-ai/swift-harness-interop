@@ -946,7 +946,7 @@ extension SessionConversion {
     /// v1 export keeps labelled tool text, so its images stay placeholders too.
     static func holdsImages(_ agent: HarnessAgent, openCodeFormat: String) -> Bool {
         switch agent {
-        case .claudeCode, .codex, .kiro: return true
+        case .claudeCode, .codex, .kiro, .agentHarness: return true
         case .openCode: return openCodeFormat == HarnessTranscriptFormat.openCodeExportV2
         case .junie, .antigravity: return false
         }
@@ -973,6 +973,10 @@ extension SessionConversion {
             return try KiroTranscriptCodec.encode(conversation, id: sessionID, directory: directory, title: title, model: model, now: now)
         case .junie:
             return try JunieTranscriptCodec.encode(conversation, id: sessionID, directory: directory, title: title, model: model, now: now)
+        case .agentHarness:
+            return try AgentHarnessTranscriptCodec.encode(
+                conversation, id: sessionID, directory: directory, title: title, model: model, now: now
+            )
         case .claudeCode:
             var parent: String?
             let rows: [[String: Any]] = completedToolHistory(conversation.messages).map { ordinal, nativeTools in

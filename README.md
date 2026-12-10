@@ -12,6 +12,7 @@ Pure Swift codec and common transfer envelope library for agentic coding harness
 | Antigravity | `.antigravity` | `antigravity-sqlite-v1` |
 | Kiro | `.kiro` | `kiro-session-v1` |
 | JetBrains Junie | `.junie` | `junie-session-v1` |
+| swift-agent-harness | `.agentHarness` | `agent-harness-session-v1` |
 | Common Envelope | — | `kando.session.v1` |
 
 ## Core Types
@@ -25,6 +26,7 @@ Pure Swift codec and common transfer envelope library for agentic coding harness
   - `AntigravityTranscriptCodec`, `AntigravityTranscript`, `AntigravityWire`, `AntigravityClone`
   - `KiroTranscriptCodec`, `KiroTranscript`
   - `JunieTranscriptCodec`, `JunieNativeHistory`, `JunieJSON`, `JunieEventTranscript`
+  - `AgentHarnessTranscriptCodec`
   - `OpenCodeV2Transcript`
   - `CodexRollout`
 
@@ -74,6 +76,18 @@ for agent in history.subagents {  // history.allSubagents also lists nested agen
 | OpenAI Codex | Each `compacted` row; the summary is encrypted | Child rollouts archived with the parent, linked by `agent_path` |
 | Antigravity | Each checkpoint step, with the summary from the diagnostic log | Conversations named in `brain/<id>/.system_generated/subagents` |
 | JetBrains Junie | None: the event log is never compacted | Events of agents other than the main one |
+| swift-agent-harness | Stored as written: the file's `history` is a `SessionHistory` | None |
 | OpenCode, Kiro | None recorded | None archived |
 
 `swift run -c release harness-corpus history [--agent NAME] [--card PREFIX]` prints, for every transcript in Kando's archive, a digest of what `decode` returns and what `history` adds. Two runs with the same digest column carry the same conversation on transfer.
+
+## swift-agent-harness
+
+swift-agent-harness saves each session as one JSON document at `<directory>/<session id>.json` under
+`~/.swift-agent-harness/sessions`, `<directory>` being the working directory with every character but ASCII letters
+and digits written as `-`. The document's `history` field is a `SessionHistory`, so `history` returns it as
+stored and `decode` is the last compaction's summary, as a user message, followed by the messages after it. The
+harness also stores swift-agent's `AgentContext` beside it; the codec never reads that field. It writes a document
+with only `history` and the metadata the harness lists sessions by, and the harness rebuilds its context from
+`history` on loading. Tool calls are written as `toolUse` blocks only when their result follows; any other becomes
+labelled text, since the harness's providers reject an unanswered call.

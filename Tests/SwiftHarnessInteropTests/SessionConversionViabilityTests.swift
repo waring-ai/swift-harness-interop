@@ -36,7 +36,7 @@ import Testing
         let native = try Self.claude(SwiftHarnessInteropTests.imageConversation())
         let verdicts = SessionConversion.viability(of: native)
         for target in HarnessAgent.allCases {
-            let shown = [.claudeCode, .codex, .kiro].contains(target)
+            let shown = [.claudeCode, .codex, .kiro, .agentHarness].contains(target)
             #expect(verdicts[target] == .viable(losses: shown ? [] : [.images]), "\(target)")
         }
         let openCodeV2 = SessionConversion.viability(

@@ -21,6 +21,8 @@ extension SessionConversion {
             return try AntigravityTranscriptCodec.history(archive)
         case HarnessTranscriptFormat.junieSessionV1:
             return try JunieTranscriptCodec.history(archive)
+        case HarnessTranscriptFormat.agentHarnessSessionV1:
+            return try AgentHarnessTranscriptCodec.history(archive)
         default:
             return SessionHistory(messages: try decode(archive, requireReadableConversation: false).messages)
         }

@@ -8,6 +8,7 @@ public nonisolated enum HarnessAgent: String, Codable, CaseIterable, Sendable {
     case antigravity
     case kiro
     case junie
+    case agentHarness
 
     public var defaultFormat: String {
         switch self {
@@ -17,6 +18,7 @@ public nonisolated enum HarnessAgent: String, Codable, CaseIterable, Sendable {
         case .antigravity: return HarnessTranscriptFormat.antigravitySQLiteV1
         case .kiro: return HarnessTranscriptFormat.kiroSessionV1
         case .junie: return HarnessTranscriptFormat.junieSessionV1
+        case .agentHarness: return HarnessTranscriptFormat.agentHarnessSessionV1
         }
     }
 }
@@ -33,6 +35,7 @@ public nonisolated enum HarnessTranscriptFormat {
     public static let antigravitySessionV1 = "antigravity-sqlite-v1"
     public static let kiroSessionV1 = "kiro-session-v1"
     public static let junieSessionV1 = "junie-session-v1"
+    public static let agentHarnessSessionV1 = "agent-harness-session-v1"
 }
 
 /// The files that make up one session's transcript, with paths relative to

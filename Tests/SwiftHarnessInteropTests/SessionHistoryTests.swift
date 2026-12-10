@@ -328,7 +328,9 @@ import Testing
 
     /// Harnesses with nothing more to tell return the decoded conversation,
     /// and the common envelope answers for the native archive inside it.
-    @Test(arguments: SwiftHarnessInteropTests.captures)
+    /// The agent harness capture is compacted, so its history tells more;
+    /// `AgentHarnessCodecTests` covers it.
+    @Test(arguments: SwiftHarnessInteropTests.captures.filter { !$0.hasPrefix("agent-harness") })
     func historyOfACaptureHoldsItsDecodedConversation(_ capture: String) throws {
         let archive = try NativeTranscriptCorpus.archive(capture)
         let history = try SessionConversion.history(archive)

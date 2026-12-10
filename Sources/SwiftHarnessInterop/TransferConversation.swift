@@ -85,6 +85,7 @@ public nonisolated enum SessionConversion {
         case HarnessTranscriptFormat.antigravitySessionV1: .antigravity
         case HarnessTranscriptFormat.kiroSessionV1: .kiro
         case HarnessTranscriptFormat.junieSessionV1: .junie
+        case HarnessTranscriptFormat.agentHarnessSessionV1: .agentHarness
         default: nil
         }
     }
@@ -135,7 +136,8 @@ public nonisolated enum SessionConversion {
         .codex: "0.156.1",
         .openCode: "1.18.30",
         .kiro: KiroTranscriptCodec.formatReferenceVersion,
-        .junie: JunieTranscriptCodec.formatReferenceVersion
+        .junie: JunieTranscriptCodec.formatReferenceVersion,
+        .agentHarness: AgentHarnessTranscriptCodec.formatReferenceVersion
     ]
 
     /// OpenCode sorts messages lexically by a 48-bit time prefix. Random
@@ -149,6 +151,7 @@ public nonisolated enum SessionConversion {
 
     public static func newSessionID(for agent: HarnessAgent, now: Date = Date()) -> String {
         if agent == .junie { return JunieTranscriptCodec.newID(now: now) }
+        if agent == .agentHarness { return AgentHarnessTranscriptCodec.newID() }
         return agent == .openCode
             ? openCodeID("ses", milliseconds: Int64(now.timeIntervalSince1970 * 1000), descending: true)
             : UUID().uuidString.lowercased()
@@ -161,6 +164,7 @@ public nonisolated enum SessionConversion {
         case HarnessTranscriptFormat.antigravitySessionV1: messages = try AntigravityTranscriptCodec.decode(archive).messages
         case HarnessTranscriptFormat.kiroSessionV1: messages = try KiroTranscriptCodec.decode(archive).messages
         case HarnessTranscriptFormat.junieSessionV1: messages = try JunieTranscriptCodec.decode(archive).messages
+        case HarnessTranscriptFormat.agentHarnessSessionV1: messages = try AgentHarnessTranscriptCodec.decode(archive).messages
         case HarnessTranscriptFormat.claudeSessionV1: messages = try claude(archive)
         case HarnessTranscriptFormat.codexRolloutV1: messages = try codex(archive)
         case HarnessTranscriptFormat.openCodeExportV1, HarnessTranscriptFormat.openCodeExportV2: messages = try openCode(archive)

@@ -47,7 +47,8 @@ nonisolated enum NativeTranscriptCorpus {
         "opencode-2.0.20",
         "antigravity-1.3.4",
         "kiro-2.28.0",
-        "junie-3813.7"
+        "junie-3813.7",
+        "agent-harness-0.1.0"
     ]
 
     @Test(arguments: captures)
@@ -396,7 +397,7 @@ nonisolated enum NativeTranscriptCorpus {
                 directory: "/tmp/target-repo", title: "Images", model: "provider/model", openCodeFormat: format
             )
             let decoded = try SessionConversion.decode(converted)
-            let shown = [.claudeCode, .codex, .kiro].contains(target) || format == HarnessTranscriptFormat.openCodeExportV2
+            let shown = [.claudeCode, .codex, .kiro, .agentHarness].contains(target) || format == HarnessTranscriptFormat.openCodeExportV2
             #expect(SessionConversion.matchesReadableHistory(decoded, source), "\(target) \(format)")
             #expect(decoded.images.count == (shown ? 2 : 0), "\(target) \(format)")
             if !shown {
