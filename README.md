@@ -2,6 +2,19 @@
 
 Pure Swift codec and common transfer envelope library for agentic coding harness session transcripts.
 
+## Installation
+
+Requires Swift 6.2 or later and macOS 13 or later. To use a local checkout, add
+`.package(path: "../swift-harness-interop")` to your package dependencies and
+`.product(name: "SwiftHarnessInterop", package: "swift-harness-interop")` to your target dependencies.
+Reading compressed Codex rollouts (`.jsonl.zst`) also requires the `zstd` executable.
+
+## Transcript privacy
+
+An exported document preserves the original files byte for byte. It can contain private
+prompts, file paths, tool output, images and credentials. Review the contents before
+sharing an archive or a report from `harness-corpus`.
+
 ## Supported Harnesses & Formats
 
 | Harness | Enum Case | Native Archive Format |
@@ -91,3 +104,13 @@ harness also stores swift-agent's `AgentContext` beside it; the codec never read
 with only `history` and the metadata the harness lists sessions by, and the harness rebuilds its context from
 `history` on loading. Tool calls are written as `toolUse` blocks only when their result follows; any other becomes
 labelled text, since the harness's providers reject an unanswered call.
+
+## Development
+
+Run `swift build -c release` to build the library and command-line tool, and `swift test`
+to run the tests. Tests that need [local native captures](Tests/SwiftHarnessInteropTests/Fixtures/README.md)
+are skipped when the capture directory is absent.
+
+## License
+
+Released under the [MIT License](LICENSE).

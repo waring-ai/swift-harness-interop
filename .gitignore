@@ -6,4 +6,12 @@ DerivedData/
 .swiftpm/
 *.xcodeproj
 
-Tests/SwiftHarnessInteropTests/Fixtures/*
+/dist/
+.env
+.env.*
+!.env.example
+archive.sqlite*
+
+# Local session captures can contain private prompts, paths and credentials.
+/Tests/SwiftHarnessInteropTests/Fixtures/*
+!/Tests/SwiftHarnessInteropTests/Fixtures/README.md

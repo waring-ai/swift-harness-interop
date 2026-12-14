@@ -5,7 +5,7 @@ import Testing
 @Suite struct AgentHarnessCodecTests {
     private let capture = "agent-harness-0.1.0"
 
-    @Test func contextIsTheLastSummaryAndWhatFollowedIt() throws {
+    @Test(.requiresCaptures) func contextIsTheLastSummaryAndWhatFollowedIt() throws {
         let archive = try NativeTranscriptCorpus.archive(capture)
         let conversation = try SessionConversion.decode(archive)
         let history = try SessionConversion.history(archive)
@@ -50,7 +50,7 @@ import Testing
         #expect(SessionConversion.matchesReadableHistory(try SessionConversion.decode(archive), conversation))
     }
 
-    @Test func rejectsAFileThatIsNotTheSessionItNames() throws {
+    @Test(.requiresCaptures) func rejectsAFileThatIsNotTheSessionItNames() throws {
         var archive = try NativeTranscriptCorpus.archive(capture)
         archive.agentSessionID = "harness-other"
         #expect(throws: SessionConversionError.self) { try SessionConversion.decode(archive) }

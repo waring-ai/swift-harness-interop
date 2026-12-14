@@ -80,7 +80,7 @@ import Testing
         #expect(history.compactions.map(\.messageIndex) == [4])
     }
 
-    @Test func compactedCaptureKeepsTheTurnBeforeItsBoundary() throws {
+    @Test(.requiresCaptures) func compactedCaptureKeepsTheTurnBeforeItsBoundary() throws {
         let history = try SessionConversion.history(NativeTranscriptCorpus.archive("claude-2.1.289-compacted"))
         #expect(history.messages.map(\.text) == ["We are testing session persistence before compaction"])
         #expect(history.compactions.map(\.messageIndex) == [1])
@@ -330,7 +330,7 @@ import Testing
     /// and the common envelope answers for the native archive inside it.
     /// The agent harness capture is compacted, so its history tells more;
     /// `AgentHarnessCodecTests` covers it.
-    @Test(arguments: SwiftHarnessInteropTests.captures.filter { !$0.hasPrefix("agent-harness") })
+    @Test(.requiresCaptures, arguments: SwiftHarnessInteropTests.captures.filter { !$0.hasPrefix("agent-harness") })
     func historyOfACaptureHoldsItsDecodedConversation(_ capture: String) throws {
         let archive = try NativeTranscriptCorpus.archive(capture)
         let history = try SessionConversion.history(archive)

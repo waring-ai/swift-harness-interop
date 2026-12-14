@@ -15,7 +15,7 @@ let package = Package(
         .testTarget(
             name: "SwiftHarnessInteropTests",
             dependencies: ["SwiftHarnessInterop"],
-            resources: [.copy("Fixtures")]
+            exclude: ["Fixtures"]
         )
     ],
     swiftLanguageModes: [.v5]

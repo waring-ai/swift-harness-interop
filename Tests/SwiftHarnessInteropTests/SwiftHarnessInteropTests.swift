@@ -13,7 +13,8 @@ nonisolated enum NativeTranscriptCorpus {
         var files: [String]
     }
 
-    static let root = Bundle.module.resourceURL!
+    static let root = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
         .appendingPathComponent("Fixtures/SessionTransfer")
 
     static func archive(_ folder: String) throws -> ArchivedTranscript {
@@ -40,6 +41,12 @@ nonisolated enum NativeTranscriptCorpus {
     }
 }
 
+extension Trait where Self == ConditionTrait {
+    static var requiresCaptures: Self {
+        .enabled(if: FileManager.default.fileExists(atPath: NativeTranscriptCorpus.root.path), "Local native captures")
+    }
+}
+
 @Suite struct SwiftHarnessInteropTests {
     nonisolated static let captures = [
         "claude-2.1.289",
@@ -51,7 +58,23 @@ nonisolated enum NativeTranscriptCorpus {
         "agent-harness-0.1.0"
     ]
 
-    @Test(arguments: captures)
+    private static func sampleArchive(for agent: HarnessAgent) throws -> ArchivedTranscript {
+        let start = Date(timeIntervalSince1970: 1_795_000_000)
+        let conversation = TransferConversation(messages: [
+            .init(role: "user", text: "What is two plus two?", date: start),
+            .init(role: "assistant", text: "Four.", date: start + 1)
+        ])
+        return try SessionConversion.encode(
+            conversation,
+            for: agent,
+            sessionID: SessionConversion.newSessionID(for: agent),
+            directory: "/tmp/example",
+            title: "Arithmetic",
+            model: "provider/model"
+        )
+    }
+
+    @Test(.requiresCaptures, arguments: captures)
     func nativeCaptureMatchesIndependentlyReviewedMessages(_ capture: String) throws {
         let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive(capture))
         let expected = try NativeTranscriptCorpus.expected(capture)
@@ -63,7 +86,7 @@ nonisolated enum NativeTranscriptCorpus {
         }
     }
 
-    @Test(arguments: captures)
+    @Test(.requiresCaptures, arguments: captures)
     func allNativeSourcesConvertToEveryDestinationWithoutLosingReadableHistory(_ capture: String) throws {
         let native = try NativeTranscriptCorpus.archive(capture)
         let expected = try NativeTranscriptCorpus.expected(capture)
@@ -104,9 +127,21 @@ nonisolated enum NativeTranscriptCorpus {
         }
     }
 
-    @Test(arguments: captures)
+    @Test(arguments: HarnessAgent.allCases)
+    func syntheticSessionConvertsToEveryDestination(_ agent: HarnessAgent) throws {
+        let native = try Self.sampleArchive(for: agent)
+        let messages = try SessionConversion.decode(native).messages
+        #expect(messages.map(\.role) == ["user", "assistant"])
+        #expect(messages.map(\.text) == ["What is two plus two?", "Four."])
+        try checkCommonDocument(native)
+    }
+
+    @Test(.requiresCaptures, arguments: captures)
     func commonDocumentPreservesEveryNativeByteAndConvertsToEveryDestination(_ capture: String) throws {
-        let native = try NativeTranscriptCorpus.archive(capture)
+        try checkCommonDocument(NativeTranscriptCorpus.archive(capture))
+    }
+
+    private func checkCommonDocument(_ native: ArchivedTranscript) throws {
         let sourceAgent = try #require(SessionConversion.agent(forFormat: native.format))
         let expected = try SessionConversion.decode(native)
         let common = try SessionConversion.export(native)
@@ -162,7 +197,7 @@ nonisolated enum NativeTranscriptCorpus {
         }
     }
 
-    @Test(arguments: ["claude-2.1.289-fork", "codex-0.160.0-fork", "opencode-2.0.20-fork"])
+    @Test(.requiresCaptures, arguments: ["claude-2.1.289-fork", "codex-0.160.0-fork", "opencode-2.0.20-fork"])
     func nativeForkRetainsAncestorButExcludesLaterParentWork(_ capture: String) throws {
         let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive(capture))
         let text = conversation.messages.map(\.text).joined(separator: "\n")
@@ -174,7 +209,7 @@ nonisolated enum NativeTranscriptCorpus {
     }
 
     @Test func legacyOpenCodeImportMigrationKeepsIdentityAndHistory() throws {
-        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289"))
+        let conversation = try SessionConversion.decode(Self.sampleArchive(for: .claudeCode))
         let legacy = try SessionConversion.encode(
             conversation,
             for: .openCode,
@@ -197,7 +232,7 @@ nonisolated enum NativeTranscriptCorpus {
     func sessionsWithoutPromptsStillHaveLosslessCommonExports(_ agent: HarnessAgent) throws {
         let native: ArchivedTranscript
         if agent == .junie {
-            var snapshot = try NativeTranscriptCorpus.archive("junie-3813.7")
+            var snapshot = try Self.sampleArchive(for: .junie)
             snapshot.files.removeAll { $0.path.hasSuffix("/state.json") }
             for index in snapshot.files.indices where snapshot.files[index].path.hasSuffix("/events.jsonl") {
                 snapshot.files[index].data = Data()
@@ -223,7 +258,7 @@ nonisolated enum NativeTranscriptCorpus {
 
     @Test(arguments: ["checksum", "conversation", "schema", "version", "identity", "extraFile"])
     func corruptedCommonDocumentsFailBeforeRestoration(_ corruption: String) throws {
-        let native = try NativeTranscriptCorpus.archive("codex-0.160.0")
+        let native = try Self.sampleArchive(for: .codex)
         var common = try SessionConversion.export(native)
         var object = try #require(try JSONSerialization.jsonObject(with: common.files[0].data) as? [String: Any])
         switch corruption {
@@ -253,13 +288,13 @@ nonisolated enum NativeTranscriptCorpus {
 
     @Test(arguments: ["/absolute.bin", "../outside.bin", "a/../outside.bin", "a//alias.bin", "a/./alias.bin", "", "bad\0name"])
     func commonExportRejectsInvalidNativePaths(_ path: String) throws {
-        var native = try NativeTranscriptCorpus.archive("claude-2.1.289")
+        var native = try Self.sampleArchive(for: .claudeCode)
         native.files.append(.init(path: path, data: Data([0, 1])))
         #expect(throws: SessionConversionError.self) { try SessionConversion.export(native) }
     }
 
     @Test func duplicateNativePathsAndNestedCommonDocumentsAreRejected() throws {
-        var native = try NativeTranscriptCorpus.archive("claude-2.1.289")
+        var native = try Self.sampleArchive(for: .claudeCode)
         let common = try SessionConversion.export(native)
         native.files.append(native.files[0])
         #expect(throws: SessionConversionError.self) { try SessionConversion.export(native) }
@@ -307,7 +342,7 @@ nonisolated enum NativeTranscriptCorpus {
         #expect(readback.messages.map(\.blocks) == expected.messages.map(\.blocks))
     }
 
-    @Test func antigravityDiagnosticTranscriptMatchesNativeSteps() throws {
+    @Test(.requiresCaptures) func antigravityDiagnosticTranscriptMatchesNativeSteps() throws {
         let archive = try NativeTranscriptCorpus.archive("antigravity-1.3.4")
         let log = try #require(archive.files.first { $0.path.hasSuffix("transcript.jsonl") })
         let messages = try AntigravityTranscript.decode(log.data)
@@ -337,9 +372,10 @@ nonisolated enum NativeTranscriptCorpus {
         #expect(wire.data == data)
     }
 
-    @Test func kiroArchivesWithPublishCursorsAndSubExecutionsDecode() throws {
+    @Test(.requiresCaptures) func kiroArchivesWithPublishCursorsAndSubExecutionsDecode() throws {
         var archive = try NativeTranscriptCorpus.archive("kiro-2.28.0")
-        let session = "sessions/f0de76fe64699496/\(archive.agentSessionID)/"
+        let metadata = try #require(archive.files.first { $0.path.hasSuffix("/session.json") })
+        let session = String(metadata.path.dropLast("session.json".count))
         archive.files += [
             .init(path: session + "publish.cursor", data: Data("42".utf8)),
             .init(path: session + "sub-executions/exec-1.jsonl", data: Data())
@@ -349,7 +385,7 @@ nonisolated enum NativeTranscriptCorpus {
     }
 
     @Test func junieRestoreWritesCompleteNativeModelMemory() throws {
-        let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289"))
+        let conversation = try SessionConversion.decode(Self.sampleArchive(for: .claudeCode))
         let archive = try SessionConversion.encode(
             conversation, for: .junie, sessionID: SessionConversion.newSessionID(for: .junie),
             directory: "/tmp/junie-restore", title: "From Claude"

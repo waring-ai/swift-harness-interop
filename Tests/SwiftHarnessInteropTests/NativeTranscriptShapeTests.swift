@@ -9,7 +9,7 @@ import Testing
     // MARK: - Pairing
 
     /// Every capture's calls each have exactly one result, after the call.
-    @Test(arguments: SwiftHarnessInteropTests.captures + [
+    @Test(.requiresCaptures, arguments: SwiftHarnessInteropTests.captures + [
         "claude-2.1.289-fork", "codex-0.160.0-fork", "opencode-2.0.20-fork",
         "claude-2.1.289-compacted", "claude-2.1.289-large"
     ])
@@ -18,14 +18,14 @@ import Testing
         try Self.expectPaired(conversation)
     }
 
-    @Test func compactedCaptureKeepsOnlyTheSummary() throws {
+    @Test(.requiresCaptures) func compactedCaptureKeepsOnlyTheSummary() throws {
         let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289-compacted"))
         #expect(conversation.messages.map(\.role) == ["user"])
         #expect(conversation.messages.first?.text.contains("TOOL_74836fdb481b4e8caf33b00180511f40") == true)
         #expect(!conversation.messages.contains { $0.text.contains("before compaction") })
     }
 
-    @Test func spilledToolOutputJoinsItsResult() throws {
+    @Test(.requiresCaptures) func spilledToolOutputJoinsItsResult() throws {
         let conversation = try SessionConversion.decode(NativeTranscriptCorpus.archive("claude-2.1.289-large"))
         let results = conversation.messages.flatMap(\.blocks).compactMap { block -> String? in
             if case .toolResult(let id, let text, _) = block, id == "toolu_large_1" { return text }
@@ -103,7 +103,7 @@ import Testing
     // MARK: - Antigravity steps
 
     /// A failed step keeps only its error, which answers the call.
-    @Test func antigravityFailedStepAnswersItsCall() throws {
+    @Test(.requiresCaptures) func antigravityFailedStepAnswersItsCall() throws {
         let error = AntigravityWire.field(2, "file does not exist") + AntigravityWire.field(3, "file does not exist")
         let conversation = try Self.antigravity(status: 7) { step in
             step.replace(140, with: nil)
@@ -117,7 +117,7 @@ import Testing
     }
 
     /// A command moved to a background task answers with the runtime's notice.
-    @Test func antigravityBackgroundTaskAnswersItsCall() throws {
+    @Test(.requiresCaptures) func antigravityBackgroundTaskAnswersItsCall() throws {
         let task = AntigravityWire.field(1, "trajectory/task-2")
             + AntigravityWire.field(2, "file:///brain/task-2.log")
             + AntigravityWire.field(4, "printf probe")
